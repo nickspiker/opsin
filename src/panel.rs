@@ -47,16 +47,16 @@ pub struct PanelTools {
     pub thumb_h: usize,
 }
 
-/// visible RGB + α → α+darkness u32 (saturating on all channels), in the surface's byte order (fluor's `fmt` — see `view::argb`).
+/// visible γ2 RGB + α → α+darkness u32 (saturating on all channels), in the surface's byte order (fluor's `fmt` — see `view::argb`). The panel draws in γ2, as its colours were picked; each channel goes to fluor's `g2t` buffer code of the same light (`GAMMA2_TO_G2T`), since fluor decodes the buffer as `g2t` (see `view::display_tone`).
 fn pack(r: f32, g: f32, b: f32, a: f32) -> u32 {
-    let d = |v: f32| 255 - (v as u8 as u32);
+    let d = |v: f32| 255 - fluor::theme::GAMMA2_TO_G2T[v as u8 as usize] as u32;
     fluor::theme::fmt(((a as u8 as u32) << 24) | (d(r) << 16) | (d(g) << 8) | d(b))
 }
 
-/// α+darkness u32 (surface order) → (α, visible RGB bytes as f32). `fmt` is its own inverse, so the same call undoes the pack's swap.
+/// α+darkness u32 (surface order) → (α, visible γ2 RGB bytes as f32): [`pack`]'s inverse, the `g2t` code back to the γ2 code of its light (`G2T_TO_SDR`), so a blend read-modify-write stays in one space. `fmt` is its own inverse, so the same call undoes the pack's swap.
 fn unpack(v: u32) -> (f32, [f32; 3]) {
     let v = fluor::theme::fmt(v);
-    let vis = |shift: u32| (255 - ((v >> shift) & 0xFF)) as f32;
+    let vis = |shift: u32| fluor::theme::G2T_TO_SDR[(255 - ((v >> shift) & 0xFF)) as usize] as f32;
     ((v >> 24) as f32, [vis(16), vis(8), vis(0)])
 }
 
@@ -228,7 +228,8 @@ pub fn render_hist(dens: &[[f32; 3]], hw: usize, hh: usize, stop_bins: &[usize],
                     acc[ch] += byte;
                 }
             }
-            let b = |ch: usize| acc[ch] / HIST_OVERSAMPLE as u32;
+            // The bars' coverage is γ2 light (255 = a full bar); fluor's buffer is `g2t`, so each goes to the code of the same light (see `pack`).
+            let b = |ch: usize| fluor::theme::GAMMA2_TO_G2T[(acc[ch] / HIST_OVERSAMPLE as u32) as usize] as u32;
             out[row * hw + col] = fluor::theme::fmt(0xFF000000 | ((255 - b(0)) << 16) | ((255 - b(1)) << 8) | (255 - b(2)));
         }
     }

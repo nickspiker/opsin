@@ -18,11 +18,14 @@ use crate::convert::fold_linear;
 use crate::panel::{HIST_OVERSAMPLE, Observer, PanelTools};
 
 /// Empty-canvas backdrop behind/around the image: opaque near-black in α+darkness packing (α=0xFF, darkness ≈ high = dark visible).
-pub const BACKDROP: u32 = 0xFF_F2_F2_F2;
+pub const BACKDROP: u32 = argb(0x0D, 0x0D, 0x0D, 0xFF);
 /// Panel background — a shade above the backdrop so the tool area reads as a surface.
-const PANEL_BG: u32 = 0xFF_E6_E6_E6;
-/// Const-context version of `paint::pack_argb` — same visible-RGB → α+darkness packing, in the SURFACE's byte order: fluor's `fmt` swaps R↔B on Android's RGBA_8888 buffer and is the identity elsewhere. Every pixel opsin packs itself (this, [`encode_pixels`], the navigator thumb, the histogram) takes this path; without it the whole viewer rendered red-for-blue inside photon on Android (Nick 2026-10-05, "red blue swap or something").
+const PANEL_BG: u32 = argb(0x19, 0x19, 0x19, 0xFF);
+/// Const-context version of `paint::pack_argb` — visible RGB → α+darkness packing, in the SURFACE's byte order: fluor's `fmt` swaps R↔B on Android's RGBA_8888 buffer and is the identity elsewhere. Every pixel opsin packs itself (this, [`encode_pixels`], the navigator thumb, the histogram) takes this path; without it the whole viewer rendered red-for-blue inside photon on Android (Nick 2026-10-05, "red blue swap or something").
+/// `r`, `g`, `b` are authored γ2 (white at 255), as every opsin colour was picked; fluor's buffer is `g2t` since 2026-10-20, so each channel goes thru fluor's `GAMMA2_TO_G2T` to the code holding the same light — the colours look as they were designed instead of lifted (see [`display_tone`]).
 pub(crate) const fn argb(r: u8, g: u8, b: u8, a: u8) -> u32 {
+    let t = &fluor::theme::GAMMA2_TO_G2T;
+    let (r, g, b) = (t[r as usize], t[g as usize], t[b as usize]);
     fluor::theme::fmt(((a as u32) << 24) | (((255 - r) as u32) << 16) | (((255 - g) as u32) << 8) | ((255 - b) as u32))
 }
 /// Divider + section hairlines: flat grey, same 1px weight as Photon's button strokes.
@@ -402,19 +405,22 @@ impl Domain {
     }
 }
 
-/// Linear signed Rec.2020 → gamma-2 u8 visible → darkness-packed u32. Exposure is a Q16 integer multiply — the gain constant is the only float, precomputed once (a scalar commutes with the cmx, shifts no hue). The SINGLE display clamp in the whole pipe follows the multiply: negative light and beyond-white cannot display, and the bare integer cast would wrap (a −1 shadow pixel would speckle full-white), so the clamp is the u16 container boundary, applied at the last possible moment — everything before it is signed and recoverable. Then the EV-independent sqrt LUT (64Ki sqrts, built ONCE per process — it never varies with EV) maps to display bytes. Each output pixel depends only on its own three samples, so the pass splits across the rayon pool — this runs on every exposure-slider tick and must stay interactive at full resolution.
+/// Linear signed Rec.2020 → the buffer's `g2t` code ([`display_tone`]) → darkness-packed u32. Exposure is a Q16 integer multiply — the gain constant is the only float, precomputed once (a scalar commutes with the cmx, shifts no hue). The SINGLE display clamp in the whole pipe follows the multiply: negative light and beyond-white cannot display, and the bare integer cast would wrap (a −1 shadow pixel would speckle full-white), so the clamp is the u16 container boundary, applied at the last possible moment — everything before it is signed and recoverable. Then the EV-independent transfer LUT (64Ki entries, built ONCE per process — it never varies with EV) maps to buffer codes. Each output pixel depends only on its own three samples, so the pass splits across the rayon pool — this runs on every exposure-slider tick and must stay interactive at full resolution.
 ///
 /// `clip_show` is lumis's `preview_sub` indicator relocated to opsin's one display clamp — HERE, after the magic-9 and the EV gain, so it marks what is clipping AT DISPLAY under the current exposure and moves live with the slider. Channel-wise, same inversion as lumis: a channel at/over display white renders DARK, a channel below zero renders BLOWN. Indicator-only — `lin` is never touched, so re-encodes and the JPEG export (which takes `lin` directly) stay clean of it by construction.
 ///
-/// `hdr` applies the highlight rolloff [`crate::convert::hdr_rail`] after the clamp and before the transfer — per channel, in linear, exactly where oriel applies its `sin(πx/2)` twin. A second 64Ki LUT bakes curve+sqrt together, so the per-pixel cost is unchanged. The clip indicator is untouched by it: the inversion fires on the pre-curve over/under test, and `f(1) = 1` keeps "at display white" meaning the same thing. Display-linear 0..65535 → 0..255: the highlight rolloff when `hdr`, then the sqrt transfer. The single definition of the tone the viewer shows — [`encode_pixels`] bakes the channel-inverted form of this into its own LUT, and the calibration overlay indexes it directly, so the overlay can never land on a different tone than the capture beneath it.
+/// `hdr` applies the highlight rolloff [`crate::convert::hdr_rail`] after the clamp and before the transfer — per channel, in linear, exactly where oriel applies its `sin(πx/2)` twin. A second 64Ki LUT bakes curve+transfer together, so the per-pixel cost is unchanged. The clip indicator is untouched by it: the inversion fires on the pre-curve over/under test, and `f(1) = 1` keeps "at display white" meaning the same thing. Display-linear 0..65535 → the buffer's code: the highlight rolloff when `hdr`, then fluor's `g2t` encode. The single definition of the tone the viewer shows — [`encode_pixels`] bakes the channel-inverted form of this into its own LUT, and the calibration overlay indexes it directly, so the overlay can never land on a different tone than the capture beneath it.
+///
+/// The transfer is fluor's buffer encoding, `g2t` (white at code 194, light above it kept for HDR surfaces), NOT γ2: fluor's buffer has been `g2t` since 2026-10-20 and its finalize decodes every code as `g2t` (atanh). This wrote γ2 (white at 255) until 2026-11-21, so fluor read opsin's 194 as white and lifted everything under it: the top 0.8 stop of every image crushed to white, highlights ~half a stop bright, the clip indicator silent because opsin's own numbers never clipped (Nick 2026-11-21: "it's like they are completely smashed … It's WAY too bright!").
 pub fn display_tone(hdr: bool) -> &'static [u8] {
     static LUT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     static LUT_HDR: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     fn build(hdr: bool) -> Vec<u8> {
         (0..65536u32)
             .map(|v| {
-                let x = if hdr { crate::convert::hdr_rail(v as i64) as f32 } else { v as f32 };
-                ((x / 65535.).sqrt() * 255.) as u8
+                let x = if hdr { crate::convert::hdr_rail(v as i64) as u32 } else { v };
+                // Display-linear 0..65535 (white = 65535) → fluor's Q16 light (white = 65536), then the g2t code VSF's rule gives it.
+                fluor::theme::g2t_code(((x as u64 * 65536 + 65535 / 2) / 65535) as u32) as u8
             })
             .collect()
     }
@@ -3252,9 +3258,14 @@ fn put(target: &mut [u32], buf_w: usize, x: usize, y: usize, colour: u32) {
 mod tests {
     use super::*;
 
-    /// Darkness byte of the encoded pixel's red channel (255 = black, 0 = white).
+    /// Darkness byte of the encoded pixel's red channel (255 = black; display white is 255 − its `g2t` code 194, see [`white_dark`]).
     fn darkness_r(px: u32) -> u32 {
         (px >> 16) & 0xFF
+    }
+
+    /// The darkness display white encodes to: fluor's buffer is `g2t`, white at code 194, not 255 (see [`display_tone`]).
+    fn white_dark() -> u32 {
+        255 - display_tone(false)[65535] as u32
     }
 
     #[test]
@@ -3266,14 +3277,15 @@ mod tests {
             -500, mid, mid, // below black at EV 0
             40000, mid, mid, // legal at EV 0, blows past white at +1 EV
         ];
-        // Indicator OFF: everything clamps, over-white renders WHITE (darkness 0), negative renders BLACK (darkness 255).
+        // Indicator OFF: everything clamps, over-white renders display WHITE, negative renders BLACK (darkness 255).
         let plain = encode_pixels(&lin, 0., false, false);
-        assert_eq!(darkness_r(plain[0]), 0);
+        assert_eq!(white_dark(), 255 - 194, "white is g2t code 194");
+        assert_eq!(darkness_r(plain[0]), white_dark());
         assert_eq!(darkness_r(plain[1]), 255);
         // Indicator ON at EV 0: preview_sub inversion — over-white DARK, under-black BLOWN; the legal pixel unaffected.
         let clip0 = encode_pixels(&lin, 0., true, false);
         assert_eq!(darkness_r(clip0[0]), 255, "blown renders dark");
-        assert_eq!(darkness_r(clip0[1]), 0, "crushed renders blown");
+        assert_eq!(darkness_r(clip0[1]), white_dark(), "crushed renders blown");
         assert_eq!(darkness_r(clip0[2]), darkness_r(plain[2]), "legal pixel untouched");
         // Indicator ON at +1 EV: the 40000 pixel now exceeds display white and flips to dark — the indicator tracks the live exposure.
         let clip1 = encode_pixels(&lin, 1., true, false);
@@ -3318,7 +3330,7 @@ mod tests {
                     let lit = encode_pixels_lit(&lin, ev, clip, hdr, Some(&em));
                     let bare = encode_pixels(&lin, ev, clip, hdr);
                     let r = |px: u32| 255 - darkness_r(px);
-                    assert_eq!(r(lit[0]), 255, "white light not white at ev {ev} hdr {hdr} clip {clip}");
+                    assert_eq!(r(lit[0]), 255 - white_dark(), "white light not white at ev {ev} hdr {hdr} clip {clip}");
                     assert_eq!(r(lit[1]), plain_tone[20000] as u32, "grey light moved at ev {ev} hdr {hdr}");
                     let gain = (2f64.powf(ev as f64) * 16.).round() as i64;
                     let g = ((10000i64 * gain) >> 4).clamp(0, 65535);

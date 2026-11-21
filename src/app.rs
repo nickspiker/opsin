@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use crate::view::{Area, HAIRLINE, Loaded, Msg, View};
 
-/// Base tone (visible RGB) for the top-bar noise texture — the controls-strip grey (`WINDOW_CONTROLS_BG` ≈ 0x1E1E1E visible) so the textured fill and the flat control fill sit at the same value.
-const BAR_TEXTURE_BASE: u32 = 0x00_1E_1E_1E;
+/// Base tone (visible buffer code) for the top-bar noise texture — fluor's controls-strip grey itself (`WINDOW_CONTROLS_BG`, stored as darkness, flipped back to visible), so the textured fill and the flat control fill sit at the same value in whatever encoding fluor's buffer uses (it was a γ2 0x1E literal until fluor went `g2t`, 2026-10-20).
+const BAR_TEXTURE_BASE: u32 = (fluor::theme::WINDOW_CONTROLS_BG ^ 0x00FF_FFFF) & 0x00FF_FFFF;
 
 /// Grace for X11's synthetic key-Release while a key is actually held (photon's chord constant).
 const CHORD_RELEASE_GRACE: Duration = Duration::from_millis(40);
