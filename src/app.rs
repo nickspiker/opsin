@@ -25,9 +25,6 @@ pub struct OpsinApp {
     title: String,
     chrome: DefaultChrome,
     view: View,
-    /// Viewport dims mirrored from init/on_resize so hit_test_map (which has no Context) can report them.
-    view_w: usize,
-    view_h: usize,
     /// Supported images in the opened folder, sorted; ←/→ step through them.
     dir_list: Vec<PathBuf>,
     /// Index into `dir_list` of the image currently shown.
@@ -118,8 +115,6 @@ impl OpsinApp {
             title,
             chrome,
             view,
-            view_w: 1280,
-            view_h: 800,
             dir_list,
             dir_idx,
             hit_count: hit_counter,
@@ -341,11 +336,10 @@ impl OpsinApp {
         ctx.window.request_redraw();
     }
 
-    /// Plain mode moved the bar and the panel: the chrome's hit stamps are stale either way — mark the layer dirty so a returning chrome re-stamps, and wipe the map now so a hidden close button can't be clicked.
+    /// Plain mode moved the bar and the panel: mark the chrome layer dirty so a returning chrome re-rasters. The stale hits need no wipe here: the host clears the map over the next frame's damage (the whole viewport) before render, and a hidden chrome claims nothing.
     fn after_plain_change(&mut self, ctx: &mut Context) {
         if self.view.take_plain_changed() {
             self.chrome.invalidate_chrome();
-            self.chrome.hit_test_map.fill(HIT_NONE);
             self.sync_area(ctx.viewport);
             ctx.window.request_redraw();
         }
@@ -425,16 +419,12 @@ impl FluorApp for OpsinApp {
 
     fn init(&mut self, ctx: &mut Context) {
         self.chrome.resize(ctx.viewport);
-        self.view_w = ctx.viewport.width_px as usize;
-        self.view_h = ctx.viewport.height_px as usize;
         self.sync_area(ctx.viewport);
         // No fit here — init runs against the guessed pre-surface viewport; the view fits at its first render with real dims.
     }
 
-    fn on_resize(&mut self, w: u32, h: u32, ctx: &mut Context) {
+    fn on_resize(&mut self, _w: u32, _h: u32, ctx: &mut Context) {
         self.chrome.resize(ctx.viewport);
-        self.view_w = w as usize;
-        self.view_h = h as usize;
         self.chrome.set_full_edge(ctx.is_maximized);
         self.sync_area(ctx.viewport);
         // Nothing view-related to do: the transform is span-relative and derived from the live area at render, so the composition rides the resize by construction.
@@ -604,11 +594,12 @@ impl FluorApp for OpsinApp {
         let clip = Some(Clip::new(ctx.damage_clip.x0, ctx.damage_clip.y0, ctx.damage_clip.x1, ctx.damage_clip.y1));
         let plain = self.view.plain();
 
-        // Front-to-back under-blend: perimeter hairline first (must own the window edge), then chrome controls, then the bar, then the view composes under those.
+        // Front-to-back under-blend: perimeter hairline first (must own the window edge), then the chrome controls (pixels and hits), then the bar, then the view composes under those.
+        // No flatten_bg_into at the end: opsin never rasterizes the chrome's bg layer (the view paints its own backdrop), so it is empty and would composite nothing.
         self.chrome.rasterize_perimeter(target, buf_w, buf_h, ctx.clip_mask);
         if !plain {
             self.chrome.rasterize_chrome(ctx.damage, ctx.text, ctx.clip_mask);
-            self.chrome.flatten_into(target, buf_w, buf_h, clip);
+            self.chrome.flatten_chrome_into(target, buf_w, buf_h, clip);
         }
 
         // ── Top bar ── full-width, Photon's horizontal-streak noise texture (composes UNDER the already-flattened chrome, so orb/title/controls stay on top). Base toned to the controls-strip grey so the textured area and the flat control fill read as one bar. The bar is the canonical window-move handle (and future menu home).
@@ -633,8 +624,8 @@ impl FluorApp for OpsinApp {
         }
     }
 
-    fn hit_test_map(&self) -> Option<(&[fluor::paint::HitId], usize, usize)> {
-        Some((&self.chrome.hit_test_map, self.view_w, self.view_h))
+    fn hit_test_map(&mut self) -> Option<(&mut [fluor::paint::HitId], usize, usize)> {
+        Some(self.chrome.hit_map_mut())
     }
 
     /// The table the host actually PAINTS hover from — set_hovered alone is state; this pipe is what puts the tint on screen. One Container walk: chrome buttons + the view's pills each contribute their tint at their id's slot.
