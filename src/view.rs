@@ -2182,14 +2182,7 @@ impl View {
                         dirty = true;
                     }
                 }
-                // Pill hover — driven by the host's stamped hit map.
-                for b in self.buttons_mut() {
-                    let over = hit == b.hit_id();
-                    if b.is_hovered() != over {
-                        b.set_hovered(over);
-                        dirty = true;
-                    }
-                }
+                // Pill hover is the host's, not the view's: its `apply_hover` walk over this view's Container sets every pill and the slider when the hit under the cursor changes (opsin's app, Photon's viewer). A second flip here was a second writer of the same flags.
                 if dirty {
                     ctx.window.request_redraw();
                 }
@@ -2443,7 +2436,7 @@ impl View {
         }
     }
 
-    /// Every pill, for hover flips and press polling.
+    /// Every pill, for press polling (hover is the host's `apply_hover` walk).
     fn buttons_mut(&mut self) -> Vec<&mut fluor::widgets::Button> {
         #[allow(unused_mut)]
         let mut pills: Vec<&mut fluor::widgets::Button> = vec![&mut self.btn_one, &mut self.btn_fit, &mut self.btn_export, &mut self.btn_info, &mut self.btn_hdr, &mut self.btn_crop, &mut self.btn_rot_ccw, &mut self.btn_rot_cw, &mut self.btn_xscale, &mut self.btn_yscale, &mut self.btn_clip, &mut self.btn_source];

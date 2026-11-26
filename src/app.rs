@@ -453,13 +453,16 @@ impl FluorApp for OpsinApp {
                 if r == EventResponse::Handled {
                     return r;
                 }
+                // Hover: one walk over every widget (chrome buttons, the view's pills and slider) when the hit under the cursor changes — the view no longer flips its pills itself.
                 if self.chrome.set_hover(hit) {
+                    fluor::host::widget::apply_hover(self as &mut dyn Container, hit);
                     ctx.window.request_redraw();
                 }
                 EventResponse::Pass
             }
             FEvent::CursorLeft => {
                 if self.chrome.set_hover(HIT_NONE) {
+                    fluor::host::widget::apply_hover(self as &mut dyn Container, HIT_NONE);
                     ctx.window.request_redraw();
                 }
                 EventResponse::Pass
