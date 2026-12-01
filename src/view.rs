@@ -73,6 +73,20 @@ fn slider_of_ev(ev: f32, baseline: f32) -> f32 {
     ((ev + baseline).clamp(EV_MIN, EV_MAX) - EV_MIN) / (EV_MAX - EV_MIN)
 }
 
+/// Zoom slider range in stops of magnification (screen px per image px): 1/64× at the left end, 64× at the right, 1:1 in the middle. The wheel and the pinch are unbounded; past either end the handle rests at that end.
+const ZOOM_STOPS: f32 = 6.;
+
+/// Magnification → slider 0..1, log2 over ±[`ZOOM_STOPS`].
+fn slider_of_zoom(zoom: f32) -> f32 {
+    // WHY/PROOF: the wheel and the pinch zoom without bound, so log2 of the magnification leaves ±ZOOM_STOPS and the handle would leave the track.
+    (zoom.log2().clamp(-ZOOM_STOPS, ZOOM_STOPS) + ZOOM_STOPS) / (2. * ZOOM_STOPS)
+}
+
+/// Slider 0..1 → magnification.
+fn zoom_of_slider(v: f32) -> f32 {
+    (v * 2. * ZOOM_STOPS - ZOOM_STOPS).exp2()
+}
+
 /// The rectangle the view owns on the host's surface, in pixels. The image area is its left part, the tool panel its right part (split by the draggable divider); in plain mode the image takes all of it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Area {
@@ -143,6 +157,8 @@ impl LatestJob {
 /// Panel section rects (x0, y0, w, h) — named fields, no position-coded indexing.
 struct PanelRects {
     nav: (usize, usize, usize, usize),
+    /// The zoom slider, under the navigator.
+    zoom: (usize, usize, usize, usize),
     btns: (usize, usize, usize, usize),
     hist: (usize, usize, usize, usize),
     ev: (usize, usize, usize, usize),
@@ -740,6 +756,10 @@ pub struct View {
     btn_info: fluor::widgets::Button,
     /// True while dragging the exposure slider handle.
     ev_drag: bool,
+    /// The panel's zoom slider under the navigator (value 0..1 ↔ 1/64×..64× magnification, log2 — see [`slider_of_zoom`]).
+    zoom_slider: fluor::widgets::Slider,
+    /// True while dragging the zoom slider handle.
+    zoom_drag: bool,
     /// True while dragging inside the navigator — every cursor move re-centers the main view live.
     nav_drag: bool,
     /// The host's wake-sender, for background work that must land on the UI thread (the target scan).
@@ -808,8 +828,9 @@ pub struct View {
     hdr: bool,
     btn_hdr: fluor::widgets::Button,
     /// Controls hidden — image only, edge to edge: no panel, no HUD. A tap on the picture shows or hides them; `F` enters fitted, `N` enters at 1:1 centred; either key (or Escape) leaves.
-    /// With the controls up the picture holds still (the wheel and the zoom gesture are the host's, and the controls scale with its zoom); with them hidden the wheel, the zoom gesture and a drag move the picture.
     plain: bool,
+    /// A host that scales its own interface with the wheel and the zoom gesture (Photon, Nick 2026-10-28: "when the controls are visible, zooming and scrolling adjusts the controls, when the image alone is visible, the image gets transformed"): with the controls up the picture holds still — no drag pan, the wheel passes to the host — and only with them hidden do the wheel and a drag move it. Off in standalone opsin, where the picture always moves (Nick 2026-12-01: "that was for Photon and Opsin as a viewer INSIDE Photon").
+    controls_hold_picture: bool,
     /// Where a press on the picture landed, while it may still be a TAP (the show/hide toggle): cleared once the pointer travels past half a band, which makes it a drag.
     tap_from: Option<(Coord, Coord)>,
     /// The host paints the background under the whole view (Photon's speckle): the view leaves its backdrop and panel surface unpainted.
@@ -828,6 +849,7 @@ impl View {
     /// Build the view around a loaded image, allocating its widget ids from the host's counter. The area is a placeholder until the host's first [`View::set_area`]; the load-time fit runs at the first render.
     pub fn new(loaded: Loaded, hit_counter: &mut HitId) -> Self {
         let ev_slider = fluor::widgets::Slider::new(hit_counter, 0., 0., 1., 1., EV_ZERO);
+        let zoom_slider = fluor::widgets::Slider::new(hit_counter, 0., 0., 1., 1., 0.5);
         let btn_one = fluor::widgets::Button::new(hit_counter, 0., 0., 1., 1., 1., "1:1");
         let btn_fit = fluor::widgets::Button::new(hit_counter, 0., 0., 1., 1., 1., "Fit");
         let btn_export = fluor::widgets::Button::new(hit_counter, 0., 0., 1., 1., 1., "JPEG");
@@ -896,6 +918,8 @@ impl View {
             btn_export,
             btn_info,
             ev_drag: false,
+            zoom_slider,
+            zoom_drag: false,
             nav_drag: false,
             wake: None,
             source: None,
@@ -943,6 +967,7 @@ impl View {
             hdr: false,
             btn_hdr,
             plain: false,
+            controls_hold_picture: false,
             tap_from: None,
             host_backdrop: false,
             show_info: true,
@@ -1018,6 +1043,11 @@ impl View {
         self.plain
     }
 
+    /// The host owns the wheel and the zoom gesture while the controls are up (Photon): the picture moves only with them hidden. See `controls_hold_picture`.
+    pub fn set_controls_hold_picture(&mut self, on: bool) {
+        self.controls_hold_picture = on;
+    }
+
     /// The host paints its own background under the view (Photon's speckle shows thru): the backdrop and the panel surface stay unpainted.
     pub fn set_host_backdrop(&mut self, on: bool) {
         self.host_backdrop = on;
@@ -1048,7 +1078,7 @@ impl View {
     /// Every hit id the view's widgets answer to — the host's cursor cue and press routing.
     pub fn hit_ids(&self) -> Vec<HitId> {
         #[allow(unused_mut)]
-        let mut ids = vec![self.ev_slider.hit_id(), self.btn_one.hit_id(), self.btn_fit.hit_id(), self.btn_export.hit_id(), self.btn_info.hit_id(), self.btn_hdr.hit_id(), self.btn_crop.hit_id(), self.btn_rot_ccw.hit_id(), self.btn_rot_cw.hit_id(), self.btn_xscale.hit_id(), self.btn_yscale.hit_id(), self.btn_clip.hit_id(), self.btn_source.hit_id()];
+        let mut ids = vec![self.ev_slider.hit_id(), self.zoom_slider.hit_id(), self.btn_one.hit_id(), self.btn_fit.hit_id(), self.btn_export.hit_id(), self.btn_info.hit_id(), self.btn_hdr.hit_id(), self.btn_crop.hit_id(), self.btn_rot_ccw.hit_id(), self.btn_rot_cw.hit_id(), self.btn_xscale.hit_id(), self.btn_yscale.hit_id(), self.btn_clip.hit_id(), self.btn_source.hit_id()];
         #[cfg(feature = "calibrate")]
         ids.push(self.btn_cal.hit_id());
         #[cfg(feature = "live")]
@@ -1159,6 +1189,13 @@ impl View {
         self.fitted = false;
     }
 
+    /// The zoom slider's value as the magnification, about the image area's centre — the anchored fractions ARE that point, so only `zoom_rel` changes, as with [`Self::one_to_one`].
+    fn zoom_to_slider(&mut self) {
+        let (_, _, aw, ah) = self.image_area();
+        self.zoom_rel = zoom_of_slider(self.zoom_slider.value()) / Self::area_span(aw, ah);
+        self.fitted = false;
+    }
+
     /// Rescale around a screen-space anchor so the image point under the cursor stays put — computed in derived pixel space, stored back as relative state. Zoom is unbounded — the blit cost is capped by screen area at any zoom, and the wheel factor is strictly positive so zoom can't reach 0. The host's pinch and Ctrl+wheel land here.
     pub fn zoom_around(&mut self, factor: f32, ax: f32, ay: f32) {
         if self.img_w == 0 || self.img_h == 0 || factor <= 0. {
@@ -1211,7 +1248,7 @@ impl View {
     }
 
     /// Panel section rects (x0, y0, w, h) in pixels — named, not position-coded. Stacked top-down inside the panel with uniform padding (2026-10-28: the stack used to keep fixed shares of the height while its rows grew with zoom, so the chart collapsed and the sliders ran off the bottom).
-    /// A HEIGHT BUDGET: the fixed rows (the button rows, the EV slider, the live matrix) and the padding take their unit-sized height first; the three elastic sections — navigator (the image's aspect), histogram (2:1) and chart (square) — keep their natural sizes when they fit and otherwise share what is left in proportion to them. Nothing runs past the bottom: on an area too short even for the fixed rows, a section that would start below it gets no height.
+    /// A HEIGHT BUDGET: the fixed rows (the zoom slider, the button rows, the EV slider, the live matrix) and the padding take their unit-sized height first; the three elastic sections — navigator (the image's aspect), histogram (2:1) and chart (square) — keep their natural sizes when they fit and otherwise share what is left in proportion to them. Nothing runs past the bottom: on an area too short even for the fixed rows, a section that would start below it gets no height.
     fn panel_rects(&self, viewport: Viewport) -> PanelRects {
         let vw = (self.area.x + self.area.w) as usize;
         let vh = (self.area.y + self.area.h) as usize;
@@ -1234,9 +1271,10 @@ impl View {
         #[cfg(not(feature = "live"))]
         let mat_h = 0;
         let ev_h = band;
+        let zoom_h = if self.img_w > 0 { band } else { 0 };
 
-        // The budget: what the fixed rows and the six paddings leave for the elastic sections.
-        let fixed = btn_h + ev_h + mat_h + pad * 6;
+        // The budget: what the fixed rows and the seven paddings leave for the elastic sections.
+        let fixed = zoom_h + btn_h + ev_h + mat_h + pad * 7;
         let room = vh.saturating_sub(top + fixed);
         let nav_nat = if self.img_w > 0 { w * self.img_h / self.img_w } else { 0 };
         let hist_nat = w / 2;
@@ -1255,12 +1293,13 @@ impl View {
             r
         };
         let nav = place(nav_h);
+        let zoom = place(zoom_h);
         let btns = place(btn_h);
         let hist = place(hist_h);
         let ev = place(ev_h);
         let mat = place(mat_h);
         let chart = place(chart_h);
-        PanelRects { nav, btns, hist, ev, mat, chart }
+        PanelRects { nav, zoom, btns, hist, ev, mat, chart }
     }
 
     /// The aspect-fitted thumb placement inside the navigator rect (letterboxed, centered) — blit, view-rect overlay, and cursor mapping ALL share this rect, so the navigator never stretches and clicks land exactly where they look. `None` when the panel or the image has no extent.
@@ -2141,6 +2180,12 @@ impl View {
                     self.apply_ev(v, ctx);
                     return EventResponse::Handled;
                 }
+                if self.zoom_drag {
+                    self.zoom_slider.set_value_from_x(cx);
+                    self.zoom_to_slider();
+                    ctx.window.request_redraw();
+                    return EventResponse::Handled;
+                }
                 if self.nav_drag {
                     self.nav_center(ctx.viewport, cx, cy);
                     ctx.window.request_redraw();
@@ -2210,6 +2255,12 @@ impl View {
                         let v = self.ev_slider.value();
                         self.apply_ev(v, ctx);
                     }
+                    if hit == self.zoom_slider.hit_id() && self.img_w > 0 {
+                        self.zoom_drag = true;
+                        self.zoom_slider.set_value_from_x(cx);
+                        self.zoom_to_slider();
+                        ctx.window.request_redraw();
+                    }
                     #[cfg(feature = "live")]
                     if let Some(i) = self.mat_sliders.iter().position(|s| s.hit_id() == hit) {
                         self.mat_drag = Some(i);
@@ -2237,6 +2288,14 @@ impl View {
                         self.apply_ev(v, ctx);
                         return EventResponse::Handled;
                     }
+                    // Zoom slider — the same: press anywhere on its band.
+                    if hit_rect(rects.zoom) && self.img_w > 0 {
+                        self.zoom_drag = true;
+                        self.zoom_slider.set_value_from_x(cx);
+                        self.zoom_to_slider();
+                        ctx.window.request_redraw();
+                        return EventResponse::Handled;
+                    }
                     // Navigator press → live drag: center immediately and keep re-centering on every cursor move until release. Panel dead space (gaps, section padding) is the host's (a window drag on the desktop).
                     if self.nav_hit(ctx.viewport, cx, cy).is_some() {
                         self.nav_drag = true;
@@ -2259,9 +2318,9 @@ impl View {
                         ctx.window.request_redraw();
                         return EventResponse::Handled;
                     }
-                    // A press on the picture may be the show/hide tap; only with the controls hidden does it also drag the picture (with them up the picture holds still).
+                    // A press on the picture may be the show/hide tap; it also drags the picture, except under a host whose controls hold it still while they are up.
                     self.tap_from = Some((cx, cy));
-                    if self.plain {
+                    if self.plain || !self.controls_hold_picture {
                         self.drag = Some((cx, cy));
                     }
                     return EventResponse::Handled;
@@ -2282,7 +2341,7 @@ impl View {
                     self.set_plain(plain, ctx);
                     return EventResponse::Handled;
                 }
-                let was = self.drag.is_some() || self.crop_drag.is_some() || self.divider_drag || self.ev_drag || self.nav_drag;
+                let was = self.drag.is_some() || self.crop_drag.is_some() || self.divider_drag || self.ev_drag || self.zoom_drag || self.nav_drag;
                 self.drag = None;
                 self.crop_drag = None;
                 #[cfg(feature = "live")]
@@ -2291,6 +2350,7 @@ impl View {
                 }
                 self.divider_drag = false;
                 self.ev_drag = false;
+                self.zoom_drag = false;
                 self.nav_drag = false;
                 if was { EventResponse::Handled } else { EventResponse::Pass }
             }
@@ -2298,8 +2358,8 @@ impl View {
                 if !self.inside(ctx.cursor_x, ctx.cursor_y) && !cfg!(target_os = "android") {
                     return EventResponse::Pass;
                 }
-                // With the controls up the picture holds still: the wheel is the host's.
-                if !self.plain {
+                // Under a host whose controls hold the picture still, the wheel is the host's while they are up.
+                if !self.plain && self.controls_hold_picture {
                     return EventResponse::Pass;
                 }
                 match delta {
@@ -2567,7 +2627,7 @@ impl View {
         let area_x1 = ((self.area.x + self.area.w).max(0.) as usize).min(buf_w);
         let area_y1 = ((self.area.y + self.area.h).max(0.) as usize).min(buf_h);
         let divider_px = if self.plain { area_x1 } else { (self.divider_x() as usize).clamp(area_x0, area_x1.saturating_sub(1).max(area_x0)) };
-        let PanelRects { nav: _, btns, hist, ev: ev_rect, mat, chart } = self.panel_rects(viewport);
+        let PanelRects { nav: _, zoom: zoom_rect, btns, hist, ev: ev_rect, mat, chart } = self.panel_rects(viewport);
         let band = self.band(viewport);
         let pad = self.pad(viewport);
 
@@ -2578,6 +2638,14 @@ impl View {
             // Section separators under nav-buttons and hist, in the middle of the padding that follows each.
             for &(sx, sy, sw, sh) in &[btns, hist] {
                 paint::fill_rect(canvas, sx as isize, (sy + sh + pad / 2) as isize, sw as isize, 0, HAIRLINE, clip, None);
+            }
+            // Zoom slider under the navigator, the whole band wide: the handle follows the magnification the wheel, the pinch and the pills leave, read from this frame's transform; the readout stays in the row below.
+            let (zx, zy, zw, zh) = zoom_rect;
+            if zw > zh && zh > 0 {
+                self.zoom_slider.set_value(slider_of_zoom(zoom));
+                self.zoom_slider.set_rect((zx + zw / 2) as f32, (zy + zh / 2) as f32, zw as f32, zh as f32);
+                let id = self.zoom_slider.hit_id();
+                self.zoom_slider.render_content_into(canvas, Some(&mut *hit_map), id);
             }
             // 1:1 / magnification / Fit / export / Info — the band splits in fifths: fluor pill Buttons around the LIVE magnification readout (screen px per image px: 1x = pixel-exact certificate, 2.00x = zoomed in past it). The readout derives from the same per-frame span-relative transform as the blit, so it tracks every host op — press 1:1, resize, and it honestly drifts; that's the relative model reporting itself.
             let (bx, by, bw, bh2) = btns;
@@ -3182,6 +3250,7 @@ impl Container for View {
         f(&mut self.btn_clip);
         f(&mut self.btn_source);
         f(&mut self.ev_slider);
+        f(&mut self.zoom_slider);
     }
 }
 
