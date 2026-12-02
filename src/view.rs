@@ -2639,13 +2639,12 @@ impl View {
             for &(sx, sy, sw, sh) in &[btns, hist] {
                 paint::fill_rect(canvas, sx as isize, (sy + sh + pad / 2) as isize, sw as isize, 0, HAIRLINE, clip, None);
             }
-            // Zoom slider under the navigator, the whole band wide: the handle follows the magnification the wheel, the pinch and the pills leave, read from this frame's transform; the readout stays in the row below.
+            // Zoom slider under the navigator, the whole band wide: the handle follows the magnification the wheel, the pinch and the pills leave, read from this frame's transform; the readout stays in the row below. Placed here, drawn with the other sliders behind everything else in the panel (below).
             let (zx, zy, zw, zh) = zoom_rect;
-            if zw > zh && zh > 0 {
+            let zoom_shown = zw > zh && zh > 0;
+            if zoom_shown {
                 self.zoom_slider.set_value(slider_of_zoom(zoom));
                 self.zoom_slider.set_rect((zx + zw / 2) as f32, (zy + zh / 2) as f32, zw as f32, zh as f32);
-                let id = self.zoom_slider.hit_id();
-                self.zoom_slider.render_content_into(canvas, Some(&mut *hit_map), id);
             }
             // 1:1 / magnification / Fit / export / Info — the band splits in fifths: fluor pill Buttons around the LIVE magnification readout (screen px per image px: 1x = pixel-exact certificate, 2.00x = zoomed in past it). The readout derives from the same per-frame span-relative transform as the blit, so it tracks every host op — press 1:1, resize, and it honestly drifts; that's the relative model reporting itself.
             let (bx, by, bw, bh2) = btns;
@@ -2697,6 +2696,7 @@ impl View {
             }
             // Exposure slider + EV label. Label takes the band's left end, the slider the rest; the fluor Slider paints the lumis-style white/black track + circular handle.
             let (ex, ey, ew, eh) = ev_rect;
+            let mut ev_shown = false;
             if ew > 0 && eh > 0 && !self.lin.is_empty() {
                 let label_w = eh * 4;
                 let font = eh as f32 * (7. / (1 << 3) as f32);
@@ -2708,12 +2708,13 @@ impl View {
                 let sw = ew.saturating_sub(label_w);
                 if sw > eh {
                     self.ev_slider.set_rect((ex + label_w + sw / 2) as f32, (ey + eh / 2) as f32, sw as f32, eh as f32);
-                    let id = self.ev_slider.hit_id();
-                    self.ev_slider.render_content_into(canvas, Some(&mut *hit_map), id);
+                    ev_shown = true;
                 }
             }
 
             // Live colour matrix — three rows of four sliders ([r in][g in][b in][gain] per output row, labelled R/G/B), then Reset/Save. Slider positions map −12…+12 (gain 0…12) like chameleon's window; the numbers themselves read in the HUD.
+            #[cfg(feature = "live")]
+            let mut mat_shown = false;
             #[cfg(feature = "live")]
             {
                 let (mx, my, mw, mh) = mat;
@@ -2729,10 +2730,9 @@ impl View {
                             let sl = &mut self.mat_sliders[r * 4 + c];
                             let cx = mx as f32 + label_w as f32 + sw * (c as f32 + 0.5);
                             sl.set_rect(cx, cy, sw * 0.9, band as f32 * 0.8);
-                            let id = sl.hit_id();
-                            sl.render_content_into(canvas, Some(&mut *hit_map), id);
                         }
                     }
+                    mat_shown = true;
                     let ry = (my + band * 3 + pad) as f32 + band as f32 / 2.;
                     for (i, b) in [&mut self.btn_mat_reset, &mut self.btn_mat_save, &mut self.btn_rec, &mut self.btn_flip].into_iter().enumerate() {
                         b.set_rect(mx as f32 + mw as f32 * ((i as f32 + 0.5) / 4.), ry, mw as f32 * (0.9 / 4.), band as f32);
@@ -2983,6 +2983,22 @@ impl View {
                             put(canvas.pixels, buf_w, ox + px, oy + py, v);
                         }
                     }
+                }
+            }
+            // The sliders, behind every pill, the navigator and the plots. A slider claims a touch band taller than its track (fluor: span / 16) wherever nothing in front has painted yet, so drawn first it took the presses meant for the pill row beside it (Nick 2026-12-02: "Extremely difficult to press any buttons now, they get swallowed by the sliders"). Behind, it claims only the panel's empty space.
+            if zoom_shown {
+                let id = self.zoom_slider.hit_id();
+                self.zoom_slider.render_content_into(canvas, Some(&mut *hit_map), id);
+            }
+            if ev_shown {
+                let id = self.ev_slider.hit_id();
+                self.ev_slider.render_content_into(canvas, Some(&mut *hit_map), id);
+            }
+            #[cfg(feature = "live")]
+            if mat_shown {
+                for sl in &mut self.mat_sliders {
+                    let id = sl.hit_id();
+                    sl.render_content_into(canvas, Some(&mut *hit_map), id);
                 }
             }
             // Panel background under all tool content.
