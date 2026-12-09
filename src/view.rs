@@ -3666,4 +3666,50 @@ mod preview_upgrade_tests {
             other => panic!("expected a preview upgrade, got {}", match other { Msg::Tick => "Tick", _ => "something else" }),
         }
     }
+
+    /// Every pill of the live panel takes its own press (Nick 2026-12-09: "it just fucks up my calibration and makes the colour look like shit when I press record"): a slider's touch band is span / 16 tall, several rows of this panel, so a slider drawn in front of a pill takes the pill's press and moves the matrix. Rendered at a desktop window's size with Live up, the hit map under each pill, at its centre and near its four edges, is the pill's own id.
+    #[cfg(feature = "live")]
+    #[test]
+    fn the_live_panels_pills_take_their_own_presses() {
+        let (w, h) = (64usize, 48usize);
+        let counts: Vec<u16> = (0..w * h).map(|i| (8000 + (i % 97) * 60) as u16).collect();
+        let img = vsf::spectral_image::SpectralImage {
+            width: w,
+            height: h,
+            channels: ["R", "G", "B"].into_iter().map(|n| vsf::spectral_image::SpectralChannel { name: n.to_string(), curve: None }).collect(),
+            layout: vsf::spectral_image::PlaneLayout::Mosaic { cfa: vsf::Tensor::new(vec![2, 2], vec![1u8, 2, 0, 1]) },
+            samples: vsf::BitPackedTensor::pack(16, vec![h, w], &counts),
+            black: vec![0.; 3],
+            white: vec![65535.; 3],
+            make: String::new(),
+            model: String::new(),
+            provenance: vsf::spectral_image::Provenance::default(),
+            profile: None,
+            view: None,
+        };
+        let dec = crate::convert::Decoded { img, src_bits: 16, baseline_ev: 0., crop_hint: None, capture: Default::default(), foreign: Default::default(), response: None, text: String::new(), observer: String::new() };
+        let loaded = Loaded::from_decoded(dec, None, "t.dng", 0, None, true).unwrap();
+        let mut counter: HitId = 0;
+        let mut view = View::new(loaded, &mut counter);
+        view.live = Some(crate::live::Shared::new(crate::live::IDENTITY));
+
+        for (cw, ch) in [(1920usize, 1080usize), (2560, 1440), (3840, 2160), (1280, 800)] {
+            let mut pixels = vec![0u32; cw * ch];
+            let mut hit_map = vec![fluor::paint::HIT_NONE; cw * ch];
+            let mut damage = fluor::canvas::Damage::new();
+            let mut text = fluor::text::TextRenderer::new();
+            let mut canvas = Canvas::new(&mut pixels, cw, ch, &mut damage);
+            view.render(&mut canvas, Viewport::new(cw as u32, ch as u32), &mut text, fluor::canvas::PixelRect::new(0, 0, cw, ch), (0., 0.), &mut hit_map);
+            let pills = [("1:1", &view.btn_one), ("Fit", &view.btn_fit), ("JPEG", &view.btn_export), ("Info", &view.btn_info), ("Reset", &view.btn_mat_reset), ("Save", &view.btn_mat_save), ("Rec", &view.btn_rec), ("Flip", &view.btn_flip)];
+            for (name, b) in pills {
+                let r = b.bbox();
+                assert!(r.w > 1. && r.h > 1., "{name} is laid out at {cw}x{ch}");
+                let (cx, cy) = (r.x + r.w / 2., r.y + r.h / 2.);
+                for (dx, dy) in [(0., 0.), (-0.3, 0.), (0.3, 0.), (0., -0.35), (0., 0.35)] {
+                    let (px, py) = ((cx + dx * r.w) as usize, (cy + dy * r.h) as usize);
+                    assert_eq!(hit_map[py * cw + px], b.hit_id(), "{name} at {cw}x{ch}, offset ({dx}, {dy}) of its box: the press lands on another widget");
+                }
+            }
+        }
+    }
 }
