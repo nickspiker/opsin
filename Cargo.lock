@@ -1234,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "fluor"
-version = "0.0.7"
+version = "0.0.8"
 dependencies = [
  "arboard",
  "block2 0.6.2",
@@ -2298,7 +2298,7 @@ dependencies = [
 
 [[package]]
 name = "limbus"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "rawler",
  "rayon",
