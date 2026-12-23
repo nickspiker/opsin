@@ -835,7 +835,7 @@ pub struct View {
     tap_from: Option<(Coord, Coord)>,
     /// The host paints the background under the whole view (Photon's speckle): the view leaves its backdrop and panel surface unpainted.
     host_backdrop: bool,
-    /// Frame info HUD (metadata + live stats) over the image area's bottom-left; `I` toggles. Default on — opsin is an instrument, the readings are the point.
+    /// Frame info HUD (metadata + live stats) over the image area's bottom-left; `I` and the Info pill toggle. Off until asked for (Nick 2026-12-23: "info on by default is annoying").
     show_info: bool,
     title: String,
     file_name: String,
@@ -875,8 +875,7 @@ impl View {
         let mat_sliders: Vec<fluor::widgets::Slider> = (0..12).map(|i| fluor::widgets::Slider::new(hit_counter, 0., 0., 1., 1., mat_slider_pos(i, crate::live::IDENTITY[i / 4][i % 4]))).collect();
         let btn_rot_ccw = fluor::widgets::Button::new(hit_counter, 0., 0., 1., 1., 1., "CCW");
         let btn_rot_cw = fluor::widgets::Button::new(hit_counter, 0., 0., 1., 1., 1., "CW");
-        let mut btn_info = fluor::widgets::Button::new(hit_counter, 0., 0., 1., 1., 1., "Info");
-        btn_info.set_fill(Some(INFO_ON_FILL));
+        let btn_info = fluor::widgets::Button::new(hit_counter, 0., 0., 1., 1., 1., "Info");
         let btn_xscale = fluor::widgets::Button::new(hit_counter, 0., 0., 1., 1., 1., "X Lin");
         let btn_yscale = fluor::widgets::Button::new(hit_counter, 0., 0., 1., 1., 1., "Y Lin");
         let btn_clip = fluor::widgets::Button::new(hit_counter, 0., 0., 1., 1., 1., "Clip");
@@ -970,7 +969,7 @@ impl View {
             controls_hold_picture: false,
             tap_from: None,
             host_backdrop: false,
-            show_info: true,
+            show_info: false,
             title: loaded.title,
             file_name: loaded.file_name,
             frame_lines: loaded.frame_lines,
