@@ -3037,6 +3037,22 @@ impl View {
         }
 
         // Frame info HUD — bottom-left of the image area, drawn BEFORE the image so the under-compose order puts it on top: the static frame lines, then the live view state and the cursor readout (raw ADC codes of every sample in the tile under the cursor + the linear display value). A translucent dark backdrop keeps it legible over any content.
+        // The live status on its own, whenever the HUD is not there to carry it (Nick 2026-12-23: "would be nice to see what went wrong when I press live. No indication of anything"): the HUD shows only with Info on and a picture up, and a Live that failed to start or whose frames are all dropped has no picture, so its one line of explanation was never drawn. Same place, size and backing as the HUD's lines.
+        #[cfg(feature = "live")]
+        if !(self.show_info && self.img_w > 0) && !self.plain {
+            if let Some(st) = &self.live_status {
+                let bandf = band as f32;
+                let font = bandf * 0.9;
+                let pad = bandf / 2.;
+                let box_h = font * 1.3 + pad;
+                let x0 = self.area.x + pad;
+                let y_top = area_y1 as f32 - pad - box_h;
+                let w = text.draw_text_left(canvas, st, x0 + pad / 2., y_top + box_h / 2., &fluor::text::TextStyle::new(font, TEXT_GREY), clip, None);
+                // WHY/PROOF: the message carries a path and can be wider than the image area; unbounded, its backing runs over the panel.
+                let box_w = (w + pad).min(divider_px as f32 - x0);
+                paint::fill_rect(canvas, x0 as isize, y_top as isize, box_w as isize, box_h as isize, HUD_BG, clip, None);
+            }
+        }
         if self.show_info && self.img_w > 0 && !self.plain {
             let bandf = band as f32;
             // Readable at a glance, not a footnote: the same size as the pill labels' band, ~2× the panel captions.
@@ -3056,10 +3072,11 @@ impl View {
                 lines.push(r.clone());
             }
             #[cfg(feature = "live")]
+            if let Some(st) = &self.live_status {
+                lines.push(st.clone());
+            }
+            #[cfg(feature = "live")]
             if self.live.is_some() {
-                if let Some(st) = &self.live_status {
-                    lines.push(st.clone());
-                }
                 let m = self.matrix();
                 for r in 0..3 {
                     lines.push(format!("   {} {:+.3} {:+.3} {:+.3}  ×{:.2}", ["R", "G", "B"][r], m[r][0], m[r][1], m[r][2], m[r][3]));
@@ -3711,5 +3728,28 @@ mod preview_upgrade_tests {
                 }
             }
         }
+    }
+
+    /// A Live that never shows a picture still says why (Nick 2026-12-23: "No indication of anything"): with no image up and Info off, the status line is drawn in the image area. The same empty window rendered with and without a status differs, and only in the image area's lower left.
+    #[cfg(feature = "live")]
+    #[test]
+    fn a_live_status_shows_with_no_picture() {
+        let (cw, ch) = (1920usize, 1080usize);
+        let draw = |status: Option<&str>| {
+            let mut counter: HitId = 0;
+            let mut view = View::new(Loaded::empty(), &mut counter);
+            view.live_status = status.map(str::to_string);
+            let mut pixels = vec![0u32; cw * ch];
+            let mut hit_map = vec![fluor::paint::HIT_NONE; cw * ch];
+            let mut damage = fluor::canvas::Damage::new();
+            let mut text = fluor::text::TextRenderer::new();
+            let mut canvas = Canvas::new(&mut pixels, cw, ch, &mut damage);
+            view.render(&mut canvas, Viewport::new(cw as u32, ch as u32), &mut text, fluor::canvas::PixelRect::new(0, 0, cw, ch), (0., 0.), &mut hit_map);
+            pixels
+        };
+        let (bare, said) = (draw(None), draw(Some("live: /dev/video0 sends 1620×1080 frames, opsin needs 3840×2160")));
+        let changed: Vec<usize> = (0..cw * ch).filter(|&i| bare[i] != said[i]).collect();
+        assert!(changed.len() > 1 << 8, "the status draws nothing: {} pixels differ", changed.len());
+        assert!(changed.iter().all(|&i| i / cw > ch / 2 && i % cw < cw * 3 / 4), "the status drew outside the image area's lower left");
     }
 }

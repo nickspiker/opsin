@@ -5073,7 +5073,7 @@ dependencies = [
 
 [[package]]
 name = "vsf"
-version = "0.11.2"
+version = "0.11.4"
 dependencies = [
  "bitvec",
  "blake3",
