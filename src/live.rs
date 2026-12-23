@@ -128,9 +128,9 @@ fn scan_input(px: &[u8]) -> Vec<f32> {
 
 /// What chameleon is told about a webcam frame: 8-bit RGB, black 0, white 1 (the scan input is already 0..1).
 #[cfg(feature = "calibrate")]
-fn webcam_raw_info() -> chameleon::RawInfo {
+fn webcam_raw_info(w: usize, h: usize) -> chameleon::RawInfo {
     chameleon::RawInfo {
-        width: WIDTH, height: HEIGHT, rgb: true, bitdepth: 8, bitdepthold: 8, black: 0., white: 1., make: "Webcam".into(), model: "Live Capture".into(),
+        width: w, height: h, rgb: true, bitdepth: 8, bitdepthold: 8, black: 0., white: 1., make: "Webcam".into(), model: "Live Capture".into(),
         makeoffset: 0, makelen: 0, modeloffset: 0, modellen: 0, cfa: Vec::new(), cfaw: 0, cfah: 0, blackoffset: 0, blackcount: 0, blacktype: 0, orientation: 9, compression: false,
         cam2terminal9: [-0.5, 0., 3.5, -0.25, 5., -1.5, 1.5, -0.5, 0.], magic9inv: [0; 72], magicoffset: 0, profileoffset: 0, curveoffset: 0, imagedataoffset: 0, ifdoffset: 0, duck: false, save_scan: false,
     }
@@ -171,37 +171,37 @@ fn stream_lut() -> Vec<u8> {
     (0..65536u32).map(|v| ((v as f32 / 65535.).powf(1. / 2.4) * 255.) as u8).collect()
 }
 
-/// The logo light (source grid, origin x0,y0, w×h) re-gridded for a viewfinder that shows the frame turned 180°: source (sx, sy) → (WIDTH−1−sx, HEIGHT−1−sy). Upright, the source grid IS the viewfinder's ([`viewfinder_light_upright`]).
+/// The logo light (source grid, origin x0,y0, w×h) re-gridded for a viewfinder that shows the frame turned 180°: source (sx, sy) → (fw−1−sx, fh−1−sy) in a frame fw×fh. Upright, the source grid IS the viewfinder's ([`viewfinder_light_upright`]).
 #[cfg(feature = "calibrate")]
-fn viewfinder_light(x0: usize, y0: usize, w: usize, h: usize, light: &[[u16; 3]]) -> crate::view::Emissive {
-    // WHY/PROOF: the logo rect is where chameleon found it in the camera frame, and it can reach past the frame's edge — WIDTH − (x0 + w) would underflow.
-    let ox0 = WIDTH.saturating_sub(x0 + w);
-    let oy0 = HEIGHT.saturating_sub(y0 + h);
+fn viewfinder_light(fw: usize, fh: usize, x0: usize, y0: usize, w: usize, h: usize, light: &[[u16; 3]]) -> crate::view::Emissive {
+    // WHY/PROOF: the logo rect is where chameleon found it in the camera frame, and it can reach past the frame's edge — fw − (x0 + w) would underflow.
+    let ox0 = fw.saturating_sub(x0 + w);
+    let oy0 = fh.saturating_sub(y0 + h);
     let mut rgb = vec![[0u16; 3]; w * h];
     for j in 0..h {
         for i in 0..w {
             let (ox, oy) = (ox0 + i, oy0 + j);
-            if ox >= WIDTH || oy >= HEIGHT {
+            if ox >= fw || oy >= fh {
                 continue;
             }
-            let (sx, sy) = (WIDTH - 1 - ox, HEIGHT - 1 - oy);
+            let (sx, sy) = (fw - 1 - ox, fh - 1 - oy);
             if sx >= x0 && sy >= y0 && sx < x0 + w && sy < y0 + h {
                 rgb[j * w + i] = light[(sy - y0) * w + (sx - x0)];
             }
         }
     }
-    crate::view::Emissive { frame_w: WIDTH, x0: ox0, y0: oy0, w, h, rgb }
+    crate::view::Emissive { frame_w: fw, x0: ox0, y0: oy0, w, h, rgb }
 }
 
 /// The logo light for an upright viewfinder: the source grid unchanged.
 #[cfg(feature = "calibrate")]
-fn viewfinder_light_upright(x0: usize, y0: usize, w: usize, h: usize, light: &[[u16; 3]]) -> crate::view::Emissive {
-    crate::view::Emissive { frame_w: WIDTH, x0, y0, w, h, rgb: light.to_vec() }
+fn viewfinder_light_upright(fw: usize, x0: usize, y0: usize, w: usize, h: usize, light: &[[u16; 3]]) -> crate::view::Emissive {
+    crate::view::Emissive { frame_w: fw, x0, y0, w, h, rgb: light.to_vec() }
 }
 
 /// A scan's overlay, ready to composite: both rasters warped thru chameleon's 8×7 mesh ([`crate::calibrate::mesh_warp`]) and binned from its 2× space to frame pixels; the logo coverage turned into display light (white wordmark, illuminant-E rail in the destination space, each normalized on its own).
 #[cfg(feature = "calibrate")]
-fn live_overlay(lo: &chameleon::LiveOverlay, settings: &chameleon::CurrentSettings) -> LiveOverlay {
+fn live_overlay(lo: &chameleon::LiveOverlay, settings: &chameleon::CurrentSettings, fw: usize, fh: usize) -> LiveOverlay {
     let (x0, y0, w, h) = (lo.min_x, lo.min_y, lo.width, lo.height);
     let (rgba, cov) = rayon::join(|| crate::calibrate::mesh_warp(lo, &lo.flat, lo.cross_colour), || crate::calibrate::mesh_warp(lo, &lo.logo, [0.; 3]));
     // RGB input: the overlay comes back at 2× — bin it to frame scale.
@@ -211,7 +211,7 @@ fn live_overlay(lo: &chameleon::LiveOverlay, settings: &chameleon::CurrentSettin
     // Normalized over the frame-pixel raster the stream actually shows: text and rail each to their own white.
     let light: Vec<[u16; 3]> = chameleon::logo::light_layer(&cov, &rail).into_iter().map(crate::calibrate::to_light).collect();
     let (x0, y0, w, h) = (x0 / 2, y0 / 2, w / 2, h / 2);
-    let vf = [Arc::new(viewfinder_light_upright(x0, y0, w, h, &light)), Arc::new(viewfinder_light(x0, y0, w, h, &light))];
+    let vf = [Arc::new(viewfinder_light_upright(fw, x0, y0, w, h, &light)), Arc::new(viewfinder_light(fw, fh, x0, y0, w, h, &light))];
     LiveOverlay { x0, y0, w, h, rgba, light, vf }
 }
 
@@ -326,9 +326,8 @@ pub fn save_matrix_and_extra(s: &Sliders, extra_ms: u32) -> Result<PathBuf, Stri
 }
 
 /// rgb24 (full-range gamma-encoded bytes) → yuv420p, limited range, BT.2020 NCL (Kr 0.2627, Kb 0.0593): Y per pixel, Cb/Cr averaged over each 2×2. Parallel over row pairs; integer Q16 arithmetic.
-fn rgb_to_yuv420(rgb: &[u8], yuv: &mut [u8]) {
+fn rgb_to_yuv420(rgb: &[u8], yuv: &mut [u8], w: usize, h: usize) {
     use rayon::prelude::*;
-    let (w, h) = (WIDTH, HEIGHT);
     let (yp, cp) = yuv.split_at_mut(w * h);
     let (up, vp) = cp.split_at_mut(w * h / 4);
     // Y = 16 + 219·(Kr R + Kg G + Kb B)/255 ; Cb = 128 + 224·((B − Y')/(2(1−Kb)))/255 ; Cr likewise with R. Coefficients ×65536.
@@ -496,7 +495,7 @@ pub struct Recorder {
 }
 
 impl Recorder {
-    pub fn start(path: &std::path::Path, mic_fifo: &std::path::Path, sys_fifo: &std::path::Path) -> Result<Recorder, String> {
+    pub fn start(path: &std::path::Path, mic_fifo: &std::path::Path, sys_fifo: &std::path::Path, fw: usize, fh: usize) -> Result<Recorder, String> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
@@ -504,7 +503,7 @@ impl Recorder {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|e| e.to_string())?;
         let (h, m, sec, ff) = local_hms(now.as_secs(), now.subsec_millis() as u32 * REC_FPS / 1000);
         let timecode = format!("{h:02}:{m:02}:{sec:02}:{ff:02}");
-        let size = format!("{WIDTH}x{HEIGHT}");
+        let size = format!("{fw}x{fh}");
         // A fresh FIFO for the audio: opsin's mic thread writes s16 mono into it from the sample that matches the first frame. Both inputs are plain count-based streams that start at 0 together — opsin owns the clock (CFR-conformed video, contiguous audio), ffmpeg does no timestamp arithmetic at all.
         for fifo in [mic_fifo, sys_fifo] {
             let _ = std::fs::remove_file(fifo);
@@ -801,22 +800,19 @@ pub fn start(shared: Arc<Shared>, send: impl Fn(LiveMsg) + Send + Sync + 'static
     use v4l::io::traits::CaptureStream;
     let (mut path, mut stream) = open_camera()?;
 
-    // ffmpeg → loopback, exactly chameleon's invocation. Absent loopback ⇒ viewfinder only.
-    let mut ffmpeg = if std::path::Path::new(LOOPBACK).exists() {
-        let size = format!("{WIDTH}x{HEIGHT}");
+    // ffmpeg → loopback, exactly chameleon's invocation, at the size the camera's frames turn out to be (started on the first frame, restarted if the size changes). Absent loopback ⇒ viewfinder only.
+    let loopback = |w: usize, h: usize| -> Option<std::process::Child> {
+        if !std::path::Path::new(LOOPBACK).exists() {
+            return None;
+        }
+        let size = format!("{w}x{h}");
         let mut cmd = std::process::Command::new("ffmpeg");
         cmd.args(["-loglevel", "error", "-fflags", "nobuffer", "-flags", "low_delay", "-f", "rawvideo", "-pix_fmt", "yuv420p", "-s", &size, "-framerate", "15", "-color_range", "tv", "-colorspace", "bt2020nc", "-color_primaries", "bt2020", "-color_trc", "gamma22", "-i", "pipe:0", "-f", "v4l2", "-pix_fmt", "yuv420p", "-colorspace", "bt2020nc", "-color_primaries", "bt2020", "-color_trc", "gamma22", "-color_range", "tv", "-vsync", "0", LOOPBACK])
             .stdin(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit());
         die_with_parent(&mut cmd).spawn().ok()
-    } else {
-        None
     };
-    let status = match &ffmpeg {
-        Some(_) => format!("live: {path} → {LOOPBACK}"),
-        None => format!("live: {path} (no {LOOPBACK} — viewfinder only; load v4l2loopback for a virtual camera)"),
-    };
-    send(LiveMsg::Status(status));
+    send(LiveMsg::Status(format!("live: {path} opened, waiting for its first frame")));
 
     std::thread::Builder::new()
         .name("opsin-live".into())
@@ -824,17 +820,19 @@ pub fn start(shared: Arc<Shared>, send: impl Fn(LiveMsg) + Send + Sync + 'static
             // LUTs: camera code → linear u16 (gamma 2), and linear → loopback byte (gamma 1/2.4), as chameleon builds them.
             let lin_lut = frame_lin_lut();
             let enc_lut = stream_lut();
-            let n = WIDTH * HEIGHT;
-            let mut out = vec![0u8; n * 3];
+            // The frame's size is the camera's to say, frame by frame (Nick 2026-12-23: the SIGMA fp offers one mode over USB, "3840×2160 MJPG", and sends 1620×1080 3:2 inside it, with no way to change it from the computer): nothing here is sized until a frame has been decoded, and everything sized to it is rebuilt when it changes.
+            let (mut fw, mut fh, mut n) = (0usize, 0usize, 0usize);
+            let mut out: Vec<u8> = Vec::new();
+            let mut ffmpeg: Option<std::process::Child> = None;
             let mut lin_buf: Vec<i32> = Vec::new();
             let mut codes_buf: Vec<u16> = Vec::new();
-            let mut stdin = ffmpeg.as_mut().and_then(|f| f.stdin.take());
+            let mut stdin: Option<std::process::ChildStdin> = None;
             // (x0, y0, w, h, rgba) in un-rotated frame coordinates, display-linear white=1.
             let mut overlay: Option<LiveOverlay> = None;
             #[cfg(feature = "calibrate")]
             let mut cal_settings: Option<chameleon::CurrentSettings> = None;
             #[cfg(feature = "calibrate")]
-            let mut cal_info = webcam_raw_info();
+            let mut cal_info = webcam_raw_info(0, 0);
             let mut mic = AlignedMic::start(shared.av_delay_ms());
             send(LiveMsg::Status(match &mic {
                 Some(m) if m.active() => format!("live: {path} → {LOOPBACK}; mic → \"opsin aligned mic\" (delayed to match)"),
@@ -853,20 +851,20 @@ pub fn start(shared: Arc<Shared>, send: impl Fn(LiveMsg) + Send + Sync + 'static
             // The per-frame pass on its own pool, sized to leave the encoders room (see REC_ENCODE).
             let pool = rayon::ThreadPoolBuilder::new().num_threads(12).thread_name(|i| format!("opsin-live-{i}")).build().expect("live pool");
             // yuv420p planes for both ffmpegs (limited range, BT.2020 non-constant luminance): half the bytes of rgb24, and no swscale on the far side — ffmpeg's rgb→yuv conversion is single-threaded and at 4K it was the bottleneck of both the loopback and the recorder.
-            let mut yuv = vec![0u8; n * 3 / 2];
+            let mut yuv: Vec<u8> = Vec::new();
             let mut frame_no = 0u64;
-            // The last wrong frame size reported, so a camera stuck in the wrong mode says so once rather than 15 times a second.
+            // The last unusable frame size reported, so a camera sending one says so once rather than every frame.
             let mut bad_size: Option<(usize, usize)> = None;
             'capture: while !shared.stop.load(Ordering::Relaxed) {
                 // Recording requests from the UI: a new path starts (or replaces) a recording, None ends it.
                 {
                     let want = shared.record.lock().unwrap().clone();
                     match (want, recorder.as_ref().map(|r| r.path.clone())) {
-                        (Some(p), cur) if cur.as_ref() != Some(&p) => {
+                        (Some(p), cur) if cur.as_ref() != Some(&p) && n > 0 => {
                             if let Some(r) = recorder.take() {
                                 r.finish();
                             }
-                            match Recorder::start(&p, &mic_fifo, &sys_fifo) {
+                            match Recorder::start(&p, &mic_fifo, &sys_fifo, fw, fh) {
                                 Ok(r) => {
                                     shared.rec_frames.store(0, Ordering::Relaxed);
                                     // The first frame is due now; its audio starts at the moment that frame was captured: now − opsin's pipe − the camera's own latency (the operator's constant less the downstream part, which doesn't apply to a file).
@@ -924,16 +922,47 @@ pub fn start(shared: Arc<Shared>, send: impl Fn(LiveMsg) + Send + Sync + 'static
                 let options = zune_core::options::DecoderOptions::default().jpeg_set_out_colorspace(zune_core::colorspace::ColorSpace::RGB);
                 let mut dec = zune_jpeg::JpegDecoder::new_with_options(std::io::Cursor::new(mjpeg), options);
                 let Ok(px) = dec.decode() else { continue };
-                if px.len() != n * 3 {
-                    // The format negotiated is WIDTH×HEIGHT, but the camera chooses what it puts inside the JPEG: a SIGMA fp set to 3:2 sends 1620×1080 inside "3840×2160" (2026-11-04). Every frame is dropped, so say so — once per size — instead of showing "→ /dev/video10" over a stream that never starts.
-                    let got = dec.dimensions().unwrap_or((0, 0));
+                let got = dec.dimensions().unwrap_or((0, 0));
+                // WHY/PROOF: the frame is the camera's JPEG, external input: the 4:2:0 planes the stream and a recording take pair pixels 2×2, so an odd side has no plane to go to (the chroma rows would run short and the slices panic), and a decode whose length is not its stated size would index past the buffer.
+                if got.0 == 0 || got.1 == 0 || got.0 % 2 != 0 || got.1 % 2 != 0 || px.len() != got.0 * got.1 * 3 {
                     if bad_size != Some(got) {
                         bad_size = Some(got);
-                        send(LiveMsg::Status(format!("live: {path} sends {}×{} frames, opsin needs {WIDTH}×{HEIGHT} — check the camera's aspect ratio; nothing reaches {LOOPBACK}", got.0, got.1)));
+                        send(LiveMsg::Status(format!("live: {path} sends {}×{} frames ({} bytes decoded), which opsin cannot use: both sides must be even", got.0, got.1, px.len())));
                     }
                     continue;
                 }
                 bad_size = None;
+                if got != (fw, fh) {
+                    // A new size (the first frame's, or the camera changed mode): the buffers, the loopback stream and the scan are all per size. A recording is one size for its whole file, so one in progress ends here, said.
+                    (fw, fh) = got;
+                    n = fw * fh;
+                    out = vec![0u8; n * 3];
+                    yuv = vec![0u8; n * 3 / 2];
+                    overlay = None;
+                    #[cfg(feature = "calibrate")]
+                    {
+                        cal_info = webcam_raw_info(fw, fh);
+                    }
+                    drop(stdin.take());
+                    if let Some(mut f) = ffmpeg.take() {
+                        let _ = f.kill();
+                        let _ = f.wait();
+                    }
+                    ffmpeg = loopback(fw, fh);
+                    stdin = ffmpeg.as_mut().and_then(|f| f.stdin.take());
+                    let mut status = match &ffmpeg {
+                        Some(_) => format!("live: {path} {fw}×{fh} → {LOOPBACK}"),
+                        None => format!("live: {path} {fw}×{fh} (no {LOOPBACK} — viewfinder only; load v4l2loopback for a virtual camera)"),
+                    };
+                    if let Some(r) = recorder.take() {
+                        *shared.mic.feed.lock().unwrap() = None;
+                        *shared.sys.feed.lock().unwrap() = None;
+                        status = format!("{status}; recording ended at the size change → {}", r.path.display());
+                        r.finish();
+                        *shared.record.lock().unwrap() = None;
+                    }
+                    send(LiveMsg::Status(status));
+                }
 
                 #[cfg(feature = "calibrate")]
                 if shared.scan_requested.swap(false, Ordering::Relaxed) {
@@ -971,7 +1000,7 @@ pub fn start(shared: Arc<Shared>, send: impl Fn(LiveMsg) + Send + Sync + 'static
                                         }
                                     }
                                     if let Some(lo) = live {
-                                        overlay = Some(live_overlay(&lo, settings));
+                                        overlay = Some(live_overlay(&lo, settings, fw, fh));
                                         shared.overlay_frames.store(45, Ordering::Relaxed);
                                     }
                                     let readout = match cal {
@@ -1004,14 +1033,14 @@ pub fn start(shared: Arc<Shared>, send: impl Fn(LiveMsg) + Send + Sync + 'static
                     codes_buf.resize(n * 3, 0);
                 }
                 use rayon::prelude::*;
-                let row_w = WIDTH * 3;
+                let row_w = fw * 3;
                 // One parallel pass over output rows (turned 180° when the camera is mounted upside down — read once per frame, so a Flip lands on a frame boundary): linearize, overlay, matrix, then the loopback byte; the viewfinder rows (when wanted) are written in the same pass from the same linear values.
                 let turn = shared.turn.load(Ordering::Relaxed);
                 let work = |h: usize, orow: &mut [u8], lrow: Option<&mut [i32]>, crow: Option<&mut [u16]>| {
                     let (mut lrow, mut crow) = (lrow, crow);
-                    for w in 0..WIDTH {
-                        let (sh, sw) = if turn { (HEIGHT - 1 - h, WIDTH - 1 - w) } else { (h, w) };
-                        let s = (sh * WIDTH + sw) * 3;
+                    for w in 0..fw {
+                        let (sh, sw) = if turn { (fh - 1 - h, fw - 1 - w) } else { (h, w) };
+                        let s = (sh * fw + sw) * 3;
                         let (mut r, mut g, mut b) = (lin_lut[px[s] as usize] as f32, lin_lut[px[s + 1] as usize] as f32, lin_lut[px[s + 2] as usize] as f32);
                         let mut light = [0u16; 3];
                         if show_overlay {
@@ -1052,7 +1081,7 @@ pub fn start(shared: Arc<Shared>, send: impl Fn(LiveMsg) + Send + Sync + 'static
                     } else {
                         out.par_chunks_mut(row_w).enumerate().for_each(|(h, orow)| work(h, orow, None, None));
                     }
-                    rgb_to_yuv420(&out, &mut yuv);
+                    rgb_to_yuv420(&out, &mut yuv, fw, fh);
                 });
                 if let Some(s) = stdin.as_mut() {
                     if s.write_all(&yuv).is_err() {
@@ -1102,7 +1131,7 @@ pub fn start(shared: Arc<Shared>, send: impl Fn(LiveMsg) + Send + Sync + 'static
                 if want_frame {
                     shared.frame_pending.store(true, Ordering::Relaxed);
                     let emissive = overlay.as_ref().filter(|_| show_overlay).map(|o| o.vf[turn as usize].clone());
-                    send(LiveMsg::Frame(Frame { w: WIDTH, h: HEIGHT, lin: std::mem::take(&mut lin_buf), codes: std::mem::take(&mut codes_buf), emissive }));
+                    send(LiveMsg::Frame(Frame { w: fw, h: fh, lin: std::mem::take(&mut lin_buf), codes: std::mem::take(&mut codes_buf), emissive }));
                 }
             }
             drop(stdin);
@@ -1112,7 +1141,7 @@ pub fn start(shared: Arc<Shared>, send: impl Fn(LiveMsg) + Send + Sync + 'static
                 r.finish();
             }
             drop(mic);
-            if let Some(mut f) = ffmpeg {
+            if let Some(mut f) = ffmpeg.take() {
                 let _ = f.kill();
                 let _ = f.wait();
             }
@@ -1168,7 +1197,7 @@ mod light_tests {
     fn viewfinder_light_turns_with_the_frame() {
         let (x0, y0, w, h) = (10, 20, 3, 2);
         let light: Vec<[u16; 3]> = (0..w * h).map(|i| [i as u16 + 1; 3]).collect();
-        let vf = viewfinder_light(x0, y0, w, h, &light);
+        let vf = viewfinder_light(WIDTH, HEIGHT, x0, y0, w, h, &light);
         for sy in y0..y0 + h {
             for sx in x0..x0 + w {
                 assert_eq!(vf.at(WIDTH - 1 - sx, HEIGHT - 1 - sy), light[(sy - y0) * w + (sx - x0)], "source ({sx},{sy})");
@@ -1208,12 +1237,12 @@ mod overlay_tests {
                 }
             }
         }
-        let mut cal_info = webcam_raw_info();
+        let mut cal_info = webcam_raw_info(WIDTH, HEIGHT);
         let mut linear = scan_input(&px);
         let r = chameleon::scan_target(&mut chameleon::ImageData::F32Data(&mut linear), &mut cal_info, &settings, true);
         let (_, _, _, _, _, live, _) = r.expect("scan");
         let lo = live.expect("overlay");
-        let o = live_overlay(&lo, &settings);
+        let o = live_overlay(&lo, &settings, WIDTH, HEIGHT);
         let (x0, y0, ow, oh, rgba) = (o.x0, o.y0, o.w, o.h, &o.rgba);
         // The logo is light, not paint: its cell is TRUE black in the scene raster, and the light beside it is white text at exactly 65535 somewhere plus a rail at exactly 65535 in one channel somewhere, each normalized on the frame pixels the stream shows.
         let lit: Vec<usize> = (0..o.light.len()).filter(|&p| o.light[p] != [0; 3]).collect();
@@ -1268,5 +1297,17 @@ mod overlay_tests {
         assert!(n > 1000, "too few comparable pixels: {n}");
         assert!(near * 10 > n * 4, "only {near}/{n} overlay pixels within a stop of the frame");
         assert!(over * 50 < n, "{over}/{n} overlay pixels more than 3 stops OVER the frame");
+    }
+
+    /// The stream's planes at the size the SIGMA fp really sends (1620×1080, 3:2): every Y, Cb and Cr sample is written, a grey frame is grey (chroma at 128) and luma lands where its byte says, at a size other than the 3840×2160 the driver names.
+    #[test]
+    fn yuv_planes_follow_the_frames_own_size() {
+        let (w, h) = (1620usize, 1080usize);
+        let rgb = vec![200u8; w * h * 3];
+        let mut yuv = vec![0u8; w * h * 3 / 2];
+        rgb_to_yuv420(&rgb, &mut yuv, w, h);
+        let y = 16 + ((200 * ((219 * 65536) / 255)) >> 16) as u8;
+        assert!(yuv[..w * h].iter().all(|&v| v == y || v == y - 1), "luma: {} for a byte of 200, wanted {y}", yuv[0]);
+        assert!(yuv[w * h..].iter().all(|&v| v == 128), "a grey frame carries chroma");
     }
 }
