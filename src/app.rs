@@ -145,9 +145,13 @@ impl OpsinApp {
         self.view.set_busy(Some(&format!("Loading {name}…")));
         self.load_job.submit("opsin-load", move || {
             let w2 = wake.clone();
-            let r = crate::view::load_image_folded_with(&path, None, true, &move |p| {
-                let _ = w2.send(Msg::LoadProgress(token, p));
-            });
+            // A decode that panics is a load that failed, and says so (Nick 2026-12-26: "hanging at 60% on loading"): the job slot catches the unwind so the worker survives, which without this left the bar up forever with nothing sent back.
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::view::load_image_folded_with(&path, None, true, &move |p| {
+                    let _ = w2.send(Msg::LoadProgress(token, p));
+                })
+            }))
+            .unwrap_or_else(|e| Err(format!("the decoder panicked: {}", e.downcast_ref::<String>().map(String::as_str).or_else(|| e.downcast_ref::<&str>().copied()).unwrap_or("no message"))));
             let _ = wake.send(Msg::Loaded(token, path, r));
         });
     }

@@ -289,9 +289,8 @@ fn main() {
                 Ok(dec) => {
                     let t_decode = t0.elapsed();
                     let tu = std::time::Instant::now();
-                    let unpacked = dec.img.samples.unpack_u16();
-                    eprintln!("check: unpack {:?} ({} samples)", tu.elapsed(), unpacked.len());
-                    drop(unpacked);
+                    let unpacked = convert::window16(&dec.img).map(|w| w.samples.unpack_u16().len());
+                    eprintln!("check: unpack {:?} ({:?} samples, {}-bit plane)", tu.elapsed(), unpacked, dec.img.bit_depth());
                     let t1 = std::time::Instant::now();
                     match convert::to_linear(&dec) {
                         Ok((w, h, lin)) => {

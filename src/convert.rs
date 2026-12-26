@@ -1102,6 +1102,26 @@ fn apply_orientation(w: usize, h: usize, rgb: Vec<i32>, code: u16) -> (usize, us
     (ow, oh, out)
 }
 
+/// A plane deeper than 16 bits, seen through its top 16: the render, the histogram and the pixel readout all work on u16 counts, and a deep plane (a Lumis stack's exact sums: 638 frames of a Pixel 8 Pro is 20 bits, Nick 2026-12-26) has no u16 form (`unpack_u16` panics above 16, which left the window's bar at 60 % forever). The counts are shifted down by `depth − 16` and the black and white levels divided by the same power of two, so every ratio the render takes is the file's own to within the bits dropped. This is a VIEW of the plane: the file, and the decode a conversion writes from, keep every bit. A plane of 16 bits or fewer is borrowed as it is.
+pub fn window16(img: &SpectralImage) -> Result<std::borrow::Cow<'_, SpectralImage>, String> {
+    let depth = img.bit_depth();
+    if depth <= 16 {
+        return Ok(std::borrow::Cow::Borrowed(img));
+    }
+    // WHY/PROOF: the depth is the file's, and vsf unpacks into u64 at most (it panics past 64); a wider plane is refused by name instead.
+    if depth > 64 {
+        return Err(format!("a {depth}-bit plane: opsin reads planes up to 64 bits"));
+    }
+    let shift = depth as u32 - 16;
+    let counts: Vec<u16> = img.samples.unpack_u64().par_iter().map(|&v| (v >> shift) as u16).collect();
+    let scale = 1. / (1u64 << shift) as f32;
+    let mut out = img.clone();
+    out.samples = BitPackedTensor::pack(16, img.samples.shape.clone(), &counts);
+    out.black = img.black.iter().map(|b| b * scale).collect();
+    out.white = img.white.iter().map(|w| w * scale).collect();
+    Ok(std::borrow::Cow::Owned(out))
+}
+
 /// Render to linear SIGNED interleaved RGB, white at 65535 — values outside 0..65535 are preserved (negative = read noise below black / out-of-Rec.2020-gamut; above = speculars past the illuminant peak), so exposure can recover them; the single display clamp happens at the encode boundary, and so does the clip indicator (lumis `preview_sub` semantics after the display matrix + EV gain — see `encode_pixels`), so this buffer stays clean for both re-encoding and JPEG export. Mosaic: each CFA tile → one output pixel (2:1 for a 2×2 Bayer). The debayer bin, the black/white normalisation, and the camera→Rec.2020 cmx are **baked into integer Q24 constants** — the per-pixel work is one `i64` multiply-accumulate per (sample × output) and a shift; no float touches a pixel (see [`build_coefs`]). Without a cmx the constants encode a plain channel-averaged bin (raw camera space). Planar sources take the first three channels. Last, the view log's `orientation` op (EXIF tag 274, recorded at ingest) permutes the OUTPUT buffer — display honours the camera's claim while the stored plane stays exactly as captured.
 pub fn to_linear(dec: &Decoded) -> Result<(usize, usize, Vec<i32>), String> {
     to_linear_in(dec, Target::Rec2020)
@@ -1114,6 +1134,8 @@ pub fn to_linear_full(dec: &Decoded, target: Target, progress: &dyn Fn(f32)) -> 
     if cfa.shape[0] != 2 || cfa.shape[1] != 2 {
         return to_linear_in(dec, target);
     }
+    let win = window16(img)?;
+    let img = &*win;
     let (w, h) = (img.width, img.height);
     let counts = img.samples.unpack_u16();
     progress(0.05);
@@ -1188,7 +1210,8 @@ pub fn to_linear_full(dec: &Decoded, target: Target, progress: &dyn Fn(f32)) -> 
 }
 
 pub fn to_linear_in(dec: &Decoded, target: Target) -> Result<(usize, usize, Vec<i32>), String> {
-    let img = &dec.img;
+    let win = window16(&dec.img)?;
+    let img = &*win;
     // Display matrix derived fresh from the stored VSF-RGB profile: VSF_RGB2REC2020 × elected entry (the identity when there is no profile — the samples are VSF RGB), white-normalized. None ⇒ raw passthrough, only for a foreign target or a singular result.
     let cmx = display_matrix(img, target, dec.baseline_ev);
     let counts = img.samples.unpack_u16();
@@ -1892,5 +1915,44 @@ mod visual_roundtrip {
         assert!(crate::idt::IdtClip::unpaste(&target).is_err());
         std::fs::remove_file(&target).ok();
         std::fs::remove_dir(&dir).ok();
+    }
+
+    /// A plane deeper than 16 bits opens (Nick 2026-12-26: a 20-bit Lumis stack hung the load at 60 %): a 20-bit mosaic whose counts are a 16-bit plane's times 16 renders to exactly what that 16-bit plane renders to, since the window drops the four low bits and scales the levels with them. The decode itself keeps its 20 bits.
+    #[test]
+    fn a_deep_plane_renders_as_its_top_sixteen_bits() {
+        use super::*;
+        let (w, h) = (64usize, 48usize);
+        let shallow: Vec<u16> = (0..w * h).map(|i| (3000 + (i * 37) % 50000) as u16).collect();
+        let deep: Vec<u32> = shallow.iter().map(|&v| (v as u32) << 4).collect();
+        let make = |samples: BitPackedTensor, black: f32, white: f32| Decoded {
+            img: SpectralImage {
+                width: w,
+                height: h,
+                channels: ["R", "G", "B"].into_iter().map(|n| SpectralChannel { name: n.to_string(), curve: None }).collect(),
+                layout: PlaneLayout::Mosaic { cfa: Tensor::new(vec![2, 2], vec![1u8, 2, 0, 1]) },
+                samples,
+                black: vec![black; 3],
+                white: vec![white; 3],
+                make: String::new(),
+                model: String::new(),
+                provenance: Provenance::default(),
+                profile: None,
+                view: None,
+            },
+            src_bits: 16,
+            baseline_ev: 0.,
+            crop_hint: None,
+            capture: Default::default(),
+            foreign: Default::default(),
+            response: None,
+            text: String::new(),
+            observer: String::new(),
+        };
+        let a = make(BitPackedTensor::pack(16, vec![h, w], &shallow), 2552., 40792.);
+        let b = make(BitPackedTensor::pack(20, vec![h, w], &deep), 2552. * 16., 40792. * 16.);
+        assert_eq!(b.img.bit_depth(), 20);
+        assert_eq!(to_linear(&a).unwrap(), to_linear(&b).unwrap(), "the binned render");
+        assert_eq!(to_linear_full(&a, Target::Rec2020, &|_| {}).unwrap(), to_linear_full(&b, Target::Rec2020, &|_| {}).unwrap(), "the full-resolution render");
+        assert!(matches!(window16(&a.img).unwrap(), std::borrow::Cow::Borrowed(_)), "a 16-bit plane is not copied");
     }
 }

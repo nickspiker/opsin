@@ -610,7 +610,7 @@ impl Loaded {
         // `baseline_ev` is already on the decode — `load_any` read it from the headers, so every render path has it, not just this one. A VSF has nowhere to carry it yet, so a DNG→VSF convert still drops it.
         let stored_ev = crate::convert::stored_exposure_ev(&dec.img);
         let (w, h, lin) = crate::convert::to_linear(&dec)?;
-        let mut raw = RawView::from_image(&dec.img, w, h);
+        let mut raw = RawView::from_image(&*crate::convert::window16(&dec.img)?, w, h);
         raw.gains = crate::convert::display_channel_gains(&dec, crate::convert::Target::Rec2020);
         let (w, h, lin) = match max_edge {
             Some(e) => fold_linear(lin, w, h, e),
