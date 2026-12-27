@@ -3105,6 +3105,36 @@ impl View {
                     sl.render_content_into(canvas, Some(&mut *hit_map), id);
                 }
             }
+            // A slider's own row is its own (Nick 2026-12-27: "Scrub does not work, it adjusts the zoom instead … the slider height/active area is wrong"). The touch band is taller than a row, so of two sliders in adjacent rows the one drawn first claimed most of the other's row: the zoom slider took the frame slider's, and each matrix row the one under it. After all are drawn, any pixel of a slider's row that another SLIDER claimed goes back to the row's own; a pill, the navigator or a plot in front keeps what it has. The band still reaches past the row into empty panel.
+            {
+                let mut rows: Vec<(HitId, fluor::region::Region)> = Vec::new();
+                if zoom_shown {
+                    rows.push((self.zoom_slider.hit_id(), self.zoom_slider.bbox()));
+                }
+                if frame_shown {
+                    rows.push((self.frame_slider.hit_id(), self.frame_slider.bbox()));
+                }
+                if ev_shown {
+                    rows.push((self.ev_slider.hit_id(), self.ev_slider.bbox()));
+                }
+                #[cfg(feature = "live")]
+                if mat_shown {
+                    rows.extend(self.mat_sliders.iter().map(|s| (s.hit_id(), s.bbox())));
+                }
+                let (cw, chh) = (canvas.width, canvas.height);
+                for &(id, r) in &rows {
+                    // WHY/PROOF: a row is laid out from the panel's width and the window's height, and in a window dragged small it reaches past the canvas (or starts left of it, a negative float that casts to 0); the hit map is the canvas's size.
+                    let (x0, x1) = ((r.x as usize).min(cw), ((r.x + r.w) as usize).min(cw));
+                    let (y0, y1) = ((r.y as usize).min(chh), ((r.y + r.h) as usize).min(chh));
+                    for y in y0..y1 {
+                        for h in &mut hit_map[y * cw + x0..y * cw + x1] {
+                            if *h != id && rows.iter().any(|&(other, _)| other == *h) {
+                                *h = id;
+                            }
+                        }
+                    }
+                }
+            }
             // Panel background under all tool content.
             // A host painting its own background under the view keeps it: no panel surface over it.
             if !self.host_backdrop {
@@ -3822,6 +3852,14 @@ mod preview_upgrade_tests {
             let mut text = fluor::text::TextRenderer::new();
             let mut canvas = Canvas::new(&mut pixels, cw, ch, &mut damage);
             view.render(&mut canvas, Viewport::new(cw as u32, ch as u32), &mut text, fluor::canvas::PixelRect::new(0, 0, cw, ch), (0., 0.), &mut hit_map);
+            // And every slider its own row: the matrix rows are adjacent, each band taller than a row.
+            for (i, s) in view.mat_sliders.iter().enumerate() {
+                let r = s.bbox();
+                for dx in [0.1, 0.5, 0.9] {
+                    let (px, py) = ((r.x + r.w * dx) as usize, (r.y + r.h / 2.) as usize);
+                    assert_eq!(hit_map[py * cw + px], s.hit_id(), "matrix slider {i} at {cw}x{ch}: its row belongs to another widget");
+                }
+            }
             let pills = [("1:1", &view.btn_one), ("Fit", &view.btn_fit), ("JPEG", &view.btn_export), ("Info", &view.btn_info), ("Reset", &view.btn_mat_reset), ("Save", &view.btn_mat_save), ("Rec", &view.btn_rec), ("Flip", &view.btn_flip)];
             for (name, b) in pills {
                 let r = b.bbox();
@@ -3915,6 +3953,22 @@ mod preview_upgrade_tests {
 
         let mut counter: HitId = 0;
         let mut view = View::new(load_first(frames), &mut counter);
+        // The scrub slider owns its row and the zoom slider above it owns its own (the zoom slider's touch band reaches down over the frame row, and took its presses).
+        let (cw, ch) = (1920usize, 1080usize);
+        let mut pixels = vec![0u32; cw * ch];
+        let mut hit_map = vec![fluor::paint::HIT_NONE; cw * ch];
+        let mut damage = fluor::canvas::Damage::new();
+        let mut text = fluor::text::TextRenderer::new();
+        let mut canvas = Canvas::new(&mut pixels, cw, ch, &mut damage);
+        view.render(&mut canvas, Viewport::new(cw as u32, ch as u32), &mut text, fluor::canvas::PixelRect::new(0, 0, cw, ch), (0., 0.), &mut hit_map);
+        for (name, s) in [("frame", &view.frame_slider), ("zoom", &view.zoom_slider)] {
+            let r = s.bbox();
+            assert!(r.w > 1. && r.h > 1., "the {name} slider is laid out");
+            for (dx, dy) in [(0.1, 0.5), (0.5, 0.2), (0.5, 0.8), (0.9, 0.5)] {
+                let (px, py) = ((r.x + r.w * dx) as usize, (r.y + r.h * dy) as usize);
+                assert_eq!(hit_map[py * cw + px], s.hit_id(), "the {name} slider's row at ({dx}, {dy}) belongs to another widget");
+            }
+        }
         assert!(!view.step_frame(-1), "no frame before the first");
         assert!(view.step_frame(1) && view.take_frame_request() == Some(1));
         assert!(view.step_frame(1 << 3) && view.take_frame_request() == Some(2), "a long step lands on the last frame");
