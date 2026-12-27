@@ -134,6 +134,11 @@ impl OpsinApp {
 
     /// Decode `path` on a thread with the view's bar up; `Msg::Loaded` installs it (or steps on, for an arrow walk). Needs the wake sender — before it exists the path waits in `pending_open`.
     fn start_load(&mut self, path: PathBuf, step: isize) {
+        self.start_load_frame(path, step, None);
+    }
+
+    /// [`Self::start_load`] at a frame of the clip already open (`Some`): the picture on screen stays up with no bar over it until the frame arrives, so a scrub reads as the clip moving, not as a file loading.
+    fn start_load_frame(&mut self, path: PathBuf, step: isize, frame: Option<usize>) {
         let Some(wake) = self.view.wake() else {
             self.pending_open = Some(path);
             return;
@@ -142,12 +147,14 @@ impl OpsinApp {
         self.load_step = step;
         let token = self.load_token;
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        self.view.set_busy(Some(&format!("Loading {name}…")));
+        if frame.is_none() {
+            self.view.set_busy(Some(&format!("Loading {name}…")));
+        }
         self.load_job.submit("opsin-load", move || {
             let w2 = wake.clone();
             // A decode that panics is a load that failed, and says so (Nick 2026-12-26: "hanging at 60% on loading"): the job slot catches the unwind so the worker survives, which without this left the bar up forever with nothing sent back.
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                crate::view::load_image_folded_with(&path, None, true, &move |p| {
+                crate::view::load_frame_folded_with(&path, frame.unwrap_or(0), None, true, &move |p| {
                     let _ = w2.send(Msg::LoadProgress(token, p));
                 })
             }))
@@ -340,8 +347,19 @@ impl OpsinApp {
         ctx.window.request_redraw();
     }
 
+    /// A frame of the open clip the view asked for (its slider, or an arrow): loaded from the file on screen.
+    fn pump_frame(&mut self) {
+        if let Some(k) = self.view.take_frame_request() {
+            if let Some(path) = self.dir_list.get(self.dir_idx).cloned() {
+                self.load_tries = 0;
+                self.start_load_frame(path, 0, Some(k));
+            }
+        }
+    }
+
     /// Plain mode moved the bar and the panel: mark the chrome layer dirty so a returning chrome re-rasters. The stale hits need no wipe here: the host clears the map over the next frame's damage (the whole viewport) before render, and a hidden chrome claims nothing.
     fn after_plain_change(&mut self, ctx: &mut Context) {
+        self.pump_frame();
         if self.view.take_plain_changed() {
             self.chrome.invalidate_chrome();
             self.sync_area(ctx.viewport);
@@ -502,6 +520,7 @@ impl FluorApp for OpsinApp {
             FEvent::MouseInput { state: ElementState::Released, button: MouseButton::Left } => {
                 let hit = self.chrome.hit_at(ctx.cursor_x, ctx.cursor_y);
                 self.view.on_event(event, ctx, hit);
+                self.pump_frame();
                 EventResponse::Pass
             }
             FEvent::MouseWheel { .. } => {
@@ -549,12 +568,16 @@ impl FluorApp for OpsinApp {
                 }
                 let ctrl = ctx.modifiers.control_key() || ctx.modifiers.super_key();
                 match &kev.logical_key {
-                    Key::Named(NamedKey::ArrowLeft) => {
-                        self.navigate(-1, ctx);
-                        return EventResponse::Handled;
-                    }
-                    Key::Named(NamedKey::ArrowRight) => {
-                        self.navigate(1, ctx);
+                    // In a clip the arrows walk its frames (Shift: eight at a time) and step to the next file only off its first or last frame; Ctrl+arrow is always the next file.
+                    Key::Named(k @ (NamedKey::ArrowLeft | NamedKey::ArrowRight)) => {
+                        let dir: isize = if *k == NamedKey::ArrowLeft { -1 } else { 1 };
+                        let stride = if ctx.modifiers.shift_key() { 1 << 3 } else { 1 };
+                        if !ctrl && self.view.step_frame(dir * stride) {
+                            self.pump_frame();
+                            ctx.window.request_redraw();
+                        } else {
+                            self.navigate(dir, ctx);
+                        }
                         return EventResponse::Handled;
                     }
                     // Ctrl+C / Ctrl+V: the IDT clipboard — copy the current frame's DSR magic-9, paste it into the current frame (same camera only).

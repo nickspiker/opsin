@@ -159,6 +159,8 @@ struct PanelRects {
     nav: (usize, usize, usize, usize),
     /// The zoom slider, under the navigator.
     zoom: (usize, usize, usize, usize),
+    /// The clip's frame slider, under the zoom slider. Zero height unless the file is a clip.
+    frame: (usize, usize, usize, usize),
     btns: (usize, usize, usize, usize),
     hist: (usize, usize, usize, usize),
     ev: (usize, usize, usize, usize),
@@ -187,6 +189,8 @@ pub struct Loaded {
     baseline_ev: f32,
     /// The operator's exposure recorded IN THIS FILE, if it records one. `Some` overrides the carried slider position on install; `None` leaves it, which is what keeps arrowing through a folder of ungraded frames at one exposure.
     stored_ev: Option<f32>,
+    /// The frame's place in its clip, when the file is one ([`crate::convert::load_clip_frame`]).
+    clip: Option<crate::convert::ClipPlace>,
 }
 
 /// The raw sensor plane retained for the view-live histogram: unpacked counts, CFA channel routing, black/white levels, and the orientation bridge from display coords back to sensor tiles. Everything the per-frame binning needs, nothing borrowed from the decode.
@@ -609,8 +613,10 @@ impl Loaded {
     pub fn from_decoded(dec: crate::convert::Decoded, meta: Option<crate::tiff::FrameMeta>, file_name: &str, file_size: u64, max_edge: Option<usize>, keep_decode: bool) -> Result<Loaded, String> {
         // `baseline_ev` is already on the decode — `load_any` read it from the headers, so every render path has it, not just this one. A VSF has nowhere to carry it yet, so a DNG→VSF convert still drops it.
         let stored_ev = crate::convert::stored_exposure_ev(&dec.img);
-        let (w, h, lin) = crate::convert::to_linear(&dec)?;
-        let mut raw = RawView::from_image(&*crate::convert::window16(&dec.img)?, w, h);
+        let win = crate::convert::window16(&dec.img)?;
+        let (w, h, lin) = crate::convert::to_linear_of(&win, dec.baseline_ev, crate::convert::Target::Rec2020)?;
+        let mut raw = RawView::from_image(&win, w, h);
+        drop(win);
         raw.gains = crate::convert::display_channel_gains(&dec, crate::convert::Target::Rec2020);
         let (w, h, lin) = match max_edge {
             Some(e) => fold_linear(lin, w, h, e),
@@ -623,12 +629,12 @@ impl Loaded {
         let title = format!("opsin — {file_name} ({}×{}, {} ch, {}-bit)", dec.img.width, dec.img.height, dec.img.channel_count(), dec.src_bits);
         let frame_lines = frame_lines(&dec, meta.as_ref(), file_name, file_size);
         let channel_names = dec.img.channels.iter().map(|c| c.name.clone()).collect();
-        Ok(Loaded { pixels, lin, w, h, raw, dec: keep_decode.then(|| std::sync::Arc::new(dec)), title, file_name: file_name.to_string(), frame_lines, channel_names, baseline_ev, stored_ev })
+        Ok(Loaded { pixels, lin, w, h, raw, dec: keep_decode.then(|| std::sync::Arc::new(dec)), title, file_name: file_name.to_string(), frame_lines, channel_names, baseline_ev, stored_ev, clip: None })
     }
 
     /// The empty drop-target state — no image, the panel's locus/Planck chart renders from the observer alone.
     pub fn empty() -> Self {
-        Loaded { pixels: Vec::new(), lin: Vec::new(), w: 0, h: 0, raw: RawView::empty(), dec: None, file_name: String::new(), title: "opsin — drop an image".to_string(), frame_lines: Vec::new(), channel_names: Vec::new(), baseline_ev: 0., stored_ev: None }
+        Loaded { pixels: Vec::new(), lin: Vec::new(), w: 0, h: 0, raw: RawView::empty(), dec: None, file_name: String::new(), title: "opsin — drop an image".to_string(), frame_lines: Vec::new(), channel_names: Vec::new(), baseline_ev: 0., stored_ev: None, clip: None }
     }
 
     pub fn dims(&self) -> (usize, usize) {
@@ -652,15 +658,29 @@ pub fn load_image_folded(path: &Path, max_edge: Option<usize>, keep_decode: bool
 
 /// [`load_image_folded`] reporting how far along it is (0..=1) for a host that draws a bar: the stages are the file read + decode (the long one on a RAW), then the linear render. Coarse — the decoders have no hook of their own — but a bar that moves twice beats a frozen screen.
 pub fn load_image_folded_with(path: &Path, max_edge: Option<usize>, keep_decode: bool, progress: &dyn Fn(f32)) -> Result<Loaded, String> {
+    load_frame_folded_with(path, 0, max_edge, keep_decode, progress)
+}
+
+/// [`load_image_folded_with`] at frame `frame` of a clip (Nick 2026-12-27: "arrow thru frames and have a scrub/slider"); a file that is not a clip has the one picture, whatever `frame` says. A clip's frame is read on its own out of the file, so stepping costs one frame, not the clip.
+pub fn load_frame_folded_with(path: &Path, frame: usize, max_edge: Option<usize>, keep_decode: bool, progress: &dyn Fn(f32)) -> Result<Loaded, String> {
     progress(0.05);
-    let dec = crate::convert::load_any(path)?;
+    let (dec, clip) = match crate::convert::load_clip_frame(path, frame) {
+        Some(r) => r.map(|(dec, place)| (dec, Some(place)))?,
+        None => (crate::convert::load_any(path)?, None),
+    };
     progress(0.6);
     let meta = crate::tiff::FrameMeta::read_path(path).ok();
     let file_size = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let loaded = Loaded::from_decoded(dec, meta, &file_name, file_size, max_edge, keep_decode);
+    let mut loaded = Loaded::from_decoded(dec, meta, &file_name, file_size, max_edge, keep_decode)?;
+    if let Some(c) = clip {
+        // Counted from 0, as the file counts them.
+        loaded.title = format!("{}  frame {} / {}", loaded.title, c.frame, c.count - 1);
+        loaded.frame_lines.insert(0, format!("clip  frame {} / {}  {} exposures of {} s  a frame each {} s", c.frame, c.count - 1, c.exposures, trim_f(c.exposure_s as f64, 4), trim_f(c.period_ns as f64 / 1e9, 3)));
+        loaded.clip = clip;
+    }
     progress(1.0);
-    loaded
+    Ok(loaded)
 }
 
 /// The convert's heavy half, off the UI thread: re-decode the source, record the orientation the view showed and the view ops APPENDED to the translateration log (so the ingest-recorded orientation op rides ahead), write the VSF beside it.
@@ -760,6 +780,12 @@ pub struct View {
     zoom_slider: fluor::widgets::Slider,
     /// True while dragging the zoom slider handle.
     zoom_drag: bool,
+    /// The open file's place in its clip, and the scrub slider over its frames (shown for a clip of more than one). `frame_at` is the frame last asked for, which a step counts from while its load is still coming; `frame_want` is a frame the host has yet to be told about ([`View::take_frame_request`]).
+    clip: Option<crate::convert::ClipPlace>,
+    frame_slider: fluor::widgets::Slider,
+    frame_drag: bool,
+    frame_at: usize,
+    frame_want: Option<usize>,
     /// True while dragging inside the navigator — every cursor move re-centers the main view live.
     nav_drag: bool,
     /// The host's wake-sender, for background work that must land on the UI thread (the target scan).
@@ -850,6 +876,7 @@ impl View {
     pub fn new(loaded: Loaded, hit_counter: &mut HitId) -> Self {
         let ev_slider = fluor::widgets::Slider::new(hit_counter, 0., 0., 1., 1., EV_ZERO);
         let zoom_slider = fluor::widgets::Slider::new(hit_counter, 0., 0., 1., 1., 0.5);
+        let frame_slider = fluor::widgets::Slider::new(hit_counter, 0., 0., 1., 1., 0.);
         let btn_one = fluor::widgets::Button::new(hit_counter, 0., 0., 1., 1., 1., "1:1");
         let btn_fit = fluor::widgets::Button::new(hit_counter, 0., 0., 1., 1., 1., "Fit");
         let btn_export = fluor::widgets::Button::new(hit_counter, 0., 0., 1., 1., 1., "JPEG");
@@ -919,6 +946,11 @@ impl View {
             ev_drag: false,
             zoom_slider,
             zoom_drag: false,
+            clip: loaded.clip,
+            frame_slider,
+            frame_drag: false,
+            frame_at: loaded.clip.map_or(0, |c| c.frame),
+            frame_want: None,
             nav_drag: false,
             wake: None,
             source: None,
@@ -1074,10 +1106,39 @@ impl View {
         self.pixels = encode_pixels_lit(&self.lin, self.ev, self.clip_show, self.hdr, self.emissive.as_deref());
     }
 
+    /// The slider's position as a frame: asked of the host when it is not the frame already asked for.
+    fn frame_from_slider(&mut self) {
+        let Some(c) = self.clip else { return };
+        let k = (self.frame_slider.value() * (c.count - 1) as f32).round() as usize;
+        if k != self.frame_at {
+            self.frame_at = k;
+            self.frame_want = Some(k);
+        }
+    }
+
+    /// Step `delta` frames through the open clip (the arrow keys). False when the file is not a clip or the step would leave it from its first or last frame, so the host can step to the next file instead; a step that overshoots lands on the end frame.
+    pub fn step_frame(&mut self, delta: isize) -> bool {
+        let Some(c) = self.clip else { return false };
+        // WHY/PROOF: a step from the last frame forward, or the first back, leaves the clip; the frame asked for must be one of its frames.
+        let to = (self.frame_at as isize + delta).clamp(0, c.count as isize - 1) as usize;
+        if to == self.frame_at {
+            return false;
+        }
+        self.frame_at = to;
+        self.frame_want = Some(to);
+        self.frame_slider.set_value(if c.count > 1 { to as f32 / (c.count - 1) as f32 } else { 0. });
+        true
+    }
+
+    /// A frame of the open clip the operator asked for (slider or arrows) and the host has not yet loaded: taken once; the host loads it from the file it has open and installs it as any picture.
+    pub fn take_frame_request(&mut self) -> Option<usize> {
+        self.frame_want.take()
+    }
+
     /// Every hit id the view's widgets answer to — the host's cursor cue and press routing.
     pub fn hit_ids(&self) -> Vec<HitId> {
         #[allow(unused_mut)]
-        let mut ids = vec![self.ev_slider.hit_id(), self.zoom_slider.hit_id(), self.btn_one.hit_id(), self.btn_fit.hit_id(), self.btn_export.hit_id(), self.btn_info.hit_id(), self.btn_hdr.hit_id(), self.btn_crop.hit_id(), self.btn_rot_ccw.hit_id(), self.btn_rot_cw.hit_id(), self.btn_xscale.hit_id(), self.btn_yscale.hit_id(), self.btn_clip.hit_id(), self.btn_source.hit_id()];
+        let mut ids = vec![self.ev_slider.hit_id(), self.zoom_slider.hit_id(), self.frame_slider.hit_id(), self.btn_one.hit_id(), self.btn_fit.hit_id(), self.btn_export.hit_id(), self.btn_info.hit_id(), self.btn_hdr.hit_id(), self.btn_crop.hit_id(), self.btn_rot_ccw.hit_id(), self.btn_rot_cw.hit_id(), self.btn_xscale.hit_id(), self.btn_yscale.hit_id(), self.btn_clip.hit_id(), self.btn_source.hit_id()];
         #[cfg(feature = "calibrate")]
         ids.push(self.btn_cal.hit_id());
         #[cfg(feature = "live")]
@@ -1271,9 +1332,10 @@ impl View {
         let mat_h = 0;
         let ev_h = band;
         let zoom_h = if self.img_w > 0 { band } else { 0 };
+        let frame_h = if self.img_w > 0 && self.clip.is_some_and(|c| c.count > 1) { band } else { 0 };
 
         // The budget: what the fixed rows and the seven paddings leave for the elastic sections.
-        let fixed = zoom_h + btn_h + ev_h + mat_h + pad * 7;
+        let fixed = zoom_h + frame_h + btn_h + ev_h + mat_h + pad * 8;
         let room = vh.saturating_sub(top + fixed);
         let nav_nat = if self.img_w > 0 { w * self.img_h / self.img_w } else { 0 };
         let hist_nat = w / 2;
@@ -1293,12 +1355,13 @@ impl View {
         };
         let nav = place(nav_h);
         let zoom = place(zoom_h);
+        let frame = place(frame_h);
         let btns = place(btn_h);
         let hist = place(hist_h);
         let ev = place(ev_h);
         let mat = place(mat_h);
         let chart = place(chart_h);
-        PanelRects { nav, zoom, btns, hist, ev, mat, chart }
+        PanelRects { nav, zoom, frame, btns, hist, ev, mat, chart }
     }
 
     /// The aspect-fitted thumb placement inside the navigator rect (letterboxed, centered) — blit, view-rect overlay, and cursor mapping ALL share this rect, so the navigator never stretches and clicks land exactly where they look. `None` when the panel or the image has no extent.
@@ -1397,6 +1460,12 @@ impl View {
         }
         self.file_name = loaded.file_name;
         self.baseline_ev = loaded.baseline_ev;
+        self.clip = loaded.clip;
+        // The slider and the count follow the frame that arrived, unless a newer one is already asked for (a drag or held arrow outruns the loads).
+        if self.frame_want.is_none() && !self.frame_drag {
+            self.frame_at = loaded.clip.map_or(0, |c| c.frame);
+            self.frame_slider.set_value(loaded.clip.map_or(0., |c| if c.count > 1 { c.frame as f32 / (c.count - 1) as f32 } else { 0. }));
+        }
         // A file that RECORDS an exposure wins: that op is this operator's own tier of this frame, so opening it should show it graded. A file that records none leaves the slider alone, which is what keeps arrowing through a folder of ungraded frames at one exposure.
         if let Some(ev) = loaded.stored_ev {
             self.ev = ev;
@@ -1990,6 +2059,7 @@ impl View {
                 let first = self.img_w != f.w || self.img_h != f.h;
                 self.img_w = f.w;
                 self.img_h = f.h;
+                self.clip = None;
                 self.lin = f.lin;
                 self.emissive = f.emissive;
                 self.encode();
@@ -2185,6 +2255,12 @@ impl View {
                     ctx.window.request_redraw();
                     return EventResponse::Handled;
                 }
+                if self.frame_drag {
+                    self.frame_slider.set_value_from_x(cx);
+                    self.frame_from_slider();
+                    ctx.window.request_redraw();
+                    return EventResponse::Handled;
+                }
                 if self.nav_drag {
                     self.nav_center(ctx.viewport, cx, cy);
                     ctx.window.request_redraw();
@@ -2260,6 +2336,12 @@ impl View {
                         self.zoom_to_slider();
                         ctx.window.request_redraw();
                     }
+                    if hit == self.frame_slider.hit_id() && self.clip.is_some() {
+                        self.frame_drag = true;
+                        self.frame_slider.set_value_from_x(cx);
+                        self.frame_from_slider();
+                        ctx.window.request_redraw();
+                    }
                     #[cfg(feature = "live")]
                     if let Some(i) = self.mat_sliders.iter().position(|s| s.hit_id() == hit) {
                         self.mat_drag = Some(i);
@@ -2292,6 +2374,13 @@ impl View {
                         self.zoom_drag = true;
                         self.zoom_slider.set_value_from_x(cx);
                         self.zoom_to_slider();
+                        ctx.window.request_redraw();
+                        return EventResponse::Handled;
+                    }
+                    if hit_rect(rects.frame) && self.clip.is_some() {
+                        self.frame_drag = true;
+                        self.frame_slider.set_value_from_x(cx);
+                        self.frame_from_slider();
                         ctx.window.request_redraw();
                         return EventResponse::Handled;
                     }
@@ -2340,7 +2429,7 @@ impl View {
                     self.set_plain(plain, ctx);
                     return EventResponse::Handled;
                 }
-                let was = self.drag.is_some() || self.crop_drag.is_some() || self.divider_drag || self.ev_drag || self.zoom_drag || self.nav_drag;
+                let was = self.drag.is_some() || self.crop_drag.is_some() || self.divider_drag || self.ev_drag || self.zoom_drag || self.frame_drag || self.nav_drag;
                 self.drag = None;
                 self.crop_drag = None;
                 #[cfg(feature = "live")]
@@ -2349,6 +2438,7 @@ impl View {
                 }
                 self.divider_drag = false;
                 self.ev_drag = false;
+                self.frame_drag = false;
                 self.zoom_drag = false;
                 self.nav_drag = false;
                 if was { EventResponse::Handled } else { EventResponse::Pass }
@@ -2626,7 +2716,7 @@ impl View {
         let area_x1 = ((self.area.x + self.area.w).max(0.) as usize).min(buf_w);
         let area_y1 = ((self.area.y + self.area.h).max(0.) as usize).min(buf_h);
         let divider_px = if self.plain { area_x1 } else { (self.divider_x() as usize).clamp(area_x0, area_x1.saturating_sub(1).max(area_x0)) };
-        let PanelRects { nav: _, zoom: zoom_rect, btns, hist, ev: ev_rect, mat, chart } = self.panel_rects(viewport);
+        let PanelRects { nav: _, zoom: zoom_rect, frame: frame_rect, btns, hist, ev: ev_rect, mat, chart } = self.panel_rects(viewport);
         let band = self.band(viewport);
         let pad = self.pad(viewport);
 
@@ -2644,6 +2734,17 @@ impl View {
             if zoom_shown {
                 self.zoom_slider.set_value(slider_of_zoom(zoom));
                 self.zoom_slider.set_rect((zx + zw / 2) as f32, (zy + zh / 2) as f32, zw as f32, zh as f32);
+            }
+            // The clip's frames under it: the slider spans frame 0 to the last, its count beside it, counted from 0.
+            let (fx, fy, fw, fh) = frame_rect;
+            let frame_label = band * 4;
+            let frame_shown = fh > 0 && fw > frame_label + fh;
+            if frame_shown {
+                if let Some(c) = self.clip {
+                    text.draw_text_left(canvas, &format!("{} / {}", self.frame_at, c.count - 1), fx as f32, (fy + fh / 2) as f32, &fluor::text::TextStyle::new(band as f32 * (7. / (1 << 3) as f32), TEXT_GREY), clip, None);
+                }
+                let sw = fw - frame_label;
+                self.frame_slider.set_rect((fx + frame_label + sw / 2) as f32, (fy + fh / 2) as f32, sw as f32, fh as f32);
             }
             // 1:1 / magnification / Fit / export / Info — the band splits in fifths: fluor pill Buttons around the LIVE magnification readout (screen px per image px: 1x = pixel-exact certificate, 2.00x = zoomed in past it). The readout derives from the same per-frame span-relative transform as the blit, so it tracks every host op — press 1:1, resize, and it honestly drifts; that's the relative model reporting itself.
             let (bx, by, bw, bh2) = btns;
@@ -2989,6 +3090,10 @@ impl View {
                 let id = self.zoom_slider.hit_id();
                 self.zoom_slider.render_content_into(canvas, Some(&mut *hit_map), id);
             }
+            if frame_shown {
+                let id = self.frame_slider.hit_id();
+                self.frame_slider.render_content_into(canvas, Some(&mut *hit_map), id);
+            }
             if ev_shown {
                 let id = self.ev_slider.hit_id();
                 self.ev_slider.render_content_into(canvas, Some(&mut *hit_map), id);
@@ -3113,7 +3218,7 @@ impl View {
 
             // Key hints — bottom-right of the image area, dimmer than the readings, right-aligned so they hang off the edge the panel starts at. Only the keys this build has.
             let mut hints: Vec<&str> = vec![
-                "← →  next / previous",
+                "← →  next / previous  (in a clip: frames, Shift ×8, Ctrl files)",
                 "F  image only, fitted    N  image only, 1:1",
                 "1  1:1    I  info    E  export    V  convert to VSF",
                 "+ − 0  exposure    H  HDR    X  crop    r R  rotate",
@@ -3283,6 +3388,7 @@ impl Container for View {
         f(&mut self.btn_source);
         f(&mut self.ev_slider);
         f(&mut self.zoom_slider);
+        f(&mut self.frame_slider);
     }
 }
 
@@ -3750,5 +3856,73 @@ mod preview_upgrade_tests {
         let changed: Vec<usize> = (0..cw * ch).filter(|&i| bare[i] != said[i]).collect();
         assert!(changed.len() > 1 << 8, "the status draws nothing: {} pixels differ", changed.len());
         assert!(changed.iter().all(|&i| i / cw > ch / 2 && i % cw < cw * 3 / 4), "the status drew outside the image area's lower left");
+    }
+
+    /// A clip opens a frame at a time and the view walks it (Nick 2026-12-27: "arrow thru frames and have a scrub/slider"): a three-frame stacked clip written with vsf's own writer, each frame a different 19-bit level, loads the frame asked for (never another), carries its place, and the view's steps stop at the clip's ends.
+    #[test]
+    fn a_clip_loads_the_frame_asked_for_and_the_view_walks_it() {
+        use vsf::visual::clip::{ClipCodec, ClipSpec, FrameMeta, Levels, Sum, Writer};
+        let (w, h) = (16usize, 8usize);
+        let spec = ClipSpec {
+            title: "test clip".into(),
+            rate_num: 1,
+            rate_den: 10,
+            period_ns: 10_000_000_000,
+            width: w,
+            height: h,
+            cfa: vsf::Tensor::new(vec![2, 2], vec![1u8, 2, 0, 1]),
+            codec: ClipCodec::Packed { motion: false },
+            channel_names: vec!["R".into(), "G".into(), "B".into()],
+            black: vec![64.; 3],
+            white: vec![1023.; 3],
+            depth: 10,
+            orientation: 1,
+            capture: Default::default(),
+            characterization: None,
+            observer: String::new(),
+            at: None,
+        };
+        let (mut writer, mut bytes) = Writer::new(&spec).unwrap();
+        let n = 477u32;
+        for k in 0..3u64 {
+            // Frame k is flat at (k + 1) quarters of the way from black to white, in sums of n exposures: 19 bits.
+            let level = n as u64 * (64 + (1023 - 64) * (k + 1) / 4);
+            let samples = vsf::BitPackedTensor::pack(19, vec![h, w], &vec![level; w * h]);
+            let sum = Sum { exposures: n, levels: Levels { black: vec![64. * n as f32; 3], white: vec![1023. * n as f32; 3] }, motion: None };
+            let pieces = writer.packed_frame(&FrameMeta { index: k, at: k as i64 * 1000, exposure_s: 0.02, gain: 1., focus: 0 }, &sum, &samples, None).unwrap();
+            bytes.extend_from_slice(&pieces[0]);
+            bytes.extend_from_slice(&samples.data);
+            bytes.extend_from_slice(&pieces[1]);
+        }
+        bytes.extend_from_slice(&writer.close("opsin test", "close").unwrap());
+        let path = std::env::temp_dir().join(format!("opsin-clip-test-{}.vsf", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let load = |k: usize| load_frame_folded_with(&path, k, None, true, &|_| {});
+        let frames: Vec<Loaded> = (0..3).map(|k| load(k).unwrap()).collect();
+        let past = load(9).unwrap();
+        let still = crate::convert::load_any(&path);
+        let _ = std::fs::remove_file(&path);
+
+        for (k, f) in frames.iter().enumerate() {
+            let c = f.clip.expect("a clip's frame carries its place");
+            assert_eq!((c.frame, c.count, c.exposures), (k, 3, n));
+            // Flat frames, frame k at (k + 1) quarters of the range: the green of the middle pixel is (k + 1) times frame 0's (the display matrix scales all three alike), which says which frame this is.
+            let g = |f: &Loaded| f.lin[(f.h / 2 * f.w + f.w / 2) * 3 + 1] as f32;
+            assert!((g(f) / g(&frames[0]) - (k + 1) as f32).abs() < 0.02, "frame {k} rendered at {} against frame 0's {}", g(f), g(&frames[0]));
+        }
+        assert_eq!(past.clip.unwrap().frame, 2, "a frame past the end is the last");
+        assert_eq!(still.unwrap().img.bit_depth(), 19, "any reader of pictures gets frame 0, at its own depth");
+
+        let mut counter: HitId = 0;
+        let mut view = View::new(load_first(frames), &mut counter);
+        assert!(!view.step_frame(-1), "no frame before the first");
+        assert!(view.step_frame(1) && view.take_frame_request() == Some(1));
+        assert!(view.step_frame(1 << 3) && view.take_frame_request() == Some(2), "a long step lands on the last frame");
+        assert!(!view.step_frame(1), "no frame after the last");
+        assert_eq!(view.take_frame_request(), None, "a request is taken once");
+    }
+
+    fn load_first(mut frames: Vec<Loaded>) -> Loaded {
+        frames.swap_remove(0)
     }
 }

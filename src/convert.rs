@@ -193,9 +193,48 @@ fn display_from(matrix: &[f32; 9], wp: [f32; 3], target: Target, gain: f32) -> O
     Some(disp)
 }
 
+/// Where a frame sits in its clip (a VSF RAW clip, `vsf::visual::clip`): which frame of how many, and that frame's own facts for the readout.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ClipPlace {
+    pub frame: usize,
+    pub count: usize,
+    /// Exposures the frame sums (1 for real-time video).
+    pub exposures: u32,
+    pub exposure_s: f32,
+    /// The clip's frame period, nanoseconds.
+    pub period_ns: u64,
+}
+
+/// Frame `frame` of the clip at `input`, as a still's decode, and its place; `None` when `input` is not a VSF clip. The clip is read in place, one frame's bytes at a time (a stacked clip is 30 MB a frame and runs to many gigabytes: Nick's first, 2026-12-27, is 428 frames in 12.7 GB), never the whole file.
+pub fn load_clip_frame(input: &Path, frame: usize) -> Option<Result<(Decoded, ClipPlace), String>> {
+    if crate::sniff::sniff_path(input) != Some(crate::sniff::Kind::Vsf) {
+        return None;
+    }
+    let file = std::fs::File::open(input).ok()?;
+    let reader = vsf::visual::clip::Reader::open(file).ok()?;
+    Some((|| {
+        let count = reader.frames().len();
+        if count == 0 {
+            return Err("a clip with no frames".to_string());
+        }
+        // WHY/PROOF: the frame asked for is the caller's (a slider, an arrow key, a walk that began in another clip) and the count is the file's; past the end indexes off the clip's frames.
+        let frame = frame.min(count - 1);
+        let entry = &reader.frames()[frame];
+        let place = ClipPlace { frame, count, exposures: entry.exposures, exposure_s: entry.meta.exposure_s, period_ns: reader.spec().period_ns };
+        let mut v = reader.visual().map_err(|e| e.to_string())?;
+        v.planes = vec![reader.frame_plane(frame).map_err(|e| e.to_string())?];
+        Ok((decoded_of_visual(v)?, place))
+    })())
+}
+
+
 /// Decode any file into a [`Decoded`]. The bytes say what they are ([`crate::sniff`]); the name is never consulted. VSF-Image files are read directly (the profile round-trips inside the file, so a reopened VSF renders colour-managed); JPEG, WebP and JXL take their display-referred ingests; the TIFF/RAW family goes thru limbus with a camera→VSF-RGB profile when a ColorMatrix is present. Bytes with no signature, or a recognised file its decoder rejects, become a picture anyway thru [`crate::headerless`] — the decoder's complaint rides in `model` so the HUD says why you are looking at bytes.
 pub fn load_any(input: &Path) -> Result<Decoded, String> {
     use crate::sniff::Kind;
+    // A clip opens on its first frame, read in place: every reader of pictures (the thumbnailer, a conversion, Photon) gets a still of it without the file being read whole.
+    if let Some(r) = load_clip_frame(input, 0) {
+        return r.map(|(dec, _)| dec);
+    }
     let bytes = std::fs::read(input).map_err(|e| format!("{}: {e}", input.display()))?;
     let kind = crate::sniff::sniff(&bytes);
     match decode_known(input, &bytes, kind) {
@@ -832,7 +871,11 @@ pub fn srgb8(lin: &[i32], w: usize, h: usize, ev: f32, hdr: bool) -> Result<Vec<
 
 /// A file manager's thumbnail — the freedesktop thumbnailer contract (`opsin --thumbnail %i %o %s`): decode `input` ([`load_known`] — no picture of bytes), render it as the viewer opens it (the binned [`to_linear`], the file's recorded exposure else EV 0, HDR off), box-fold the long edge to `size`, and write an sRGB PNG to `out`. sRGB like the JPEG export, because that is what a file manager assumes of a thumbnail. Nothing is written to the source.
 pub fn write_thumbnail(input: &Path, size: usize, out: &Path) -> Result<(), String> {
-    let dec = load_known(input)?;
+    // A clip's thumbnail is its first frame.
+    let dec = match load_clip_frame(input, 0) {
+        Some(r) => r?.0,
+        None => load_known(input)?,
+    };
     let ev = stored_exposure_ev(&dec.img).unwrap_or(0.);
     let (w, h, lin) = to_linear(&dec)?;
     drop(dec);
@@ -1113,7 +1156,25 @@ pub fn window16(img: &SpectralImage) -> Result<std::borrow::Cow<'_, SpectralImag
         return Err(format!("a {depth}-bit plane: opsin reads planes up to 64 bits"));
     }
     let shift = depth as u32 - 16;
-    let counts: Vec<u16> = img.samples.unpack_u64().par_iter().map(|&v| (v >> shift) as u16).collect();
+    // Unpacked a block of samples at a time across the pool, each block reading only its own bytes: one thread walking a 50 MP plane a sample at a time took a second, and a clip pays it every frame.
+    let view = vsf::types::packed_view::BitPackedView::of(&img.samples)?;
+    let total = view.len();
+    const BLOCK: usize = 1 << 16;
+    let mut counts = vec![0u16; total];
+    counts.par_chunks_mut(BLOCK).enumerate().try_for_each(|(i, out)| -> Result<(), String> {
+        let n = out.len();
+        // Up to 32 bits a sample reads thru a u64 window; wider needs the u128 one, several times slower.
+        if depth <= 32 {
+            for (o, v) in out.iter_mut().zip(view.unpack_range_u32(i * BLOCK, n)?) {
+                *o = (v >> shift) as u16;
+            }
+        } else {
+            for (o, v) in out.iter_mut().zip(view.unpack_range_u64(i * BLOCK, n)?) {
+                *o = (v >> shift) as u16;
+            }
+        }
+        Ok(())
+    })?;
     let scale = 1. / (1u64 << shift) as f32;
     let mut out = img.clone();
     out.samples = BitPackedTensor::pack(16, img.samples.shape.clone(), &counts);
@@ -1210,10 +1271,13 @@ pub fn to_linear_full(dec: &Decoded, target: Target, progress: &dyn Fn(f32)) -> 
 }
 
 pub fn to_linear_in(dec: &Decoded, target: Target) -> Result<(usize, usize, Vec<i32>), String> {
-    let win = window16(&dec.img)?;
-    let img = &*win;
+    to_linear_of(&*window16(&dec.img)?, dec.baseline_ev, target)
+}
+
+/// [`to_linear_in`] on a plane already at 16 bits or under ([`window16`]'s), for a caller that windows once and reads the plane twice (the view: the render and its raw copy).
+pub fn to_linear_of(img: &SpectralImage, baseline_ev: f32, target: Target) -> Result<(usize, usize, Vec<i32>), String> {
     // Display matrix derived fresh from the stored VSF-RGB profile: VSF_RGB2REC2020 × elected entry (the identity when there is no profile — the samples are VSF RGB), white-normalized. None ⇒ raw passthrough, only for a foreign target or a singular result.
-    let cmx = display_matrix(img, target, dec.baseline_ev);
+    let cmx = display_matrix(img, target, baseline_ev);
     let counts = img.samples.unpack_u16();
 
     let (out_w, out_h, rgb) = match &img.layout {
