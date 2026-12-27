@@ -502,7 +502,8 @@ impl FluorApp for OpsinApp {
                     });
                     return response;
                 }
-                let edge = chrome::get_resize_edge(ctx.viewport, ctx.cursor_x, ctx.cursor_y);
+                // A maximized window has no edges to drag (Photon's rule): its border band lies over the panel's sliders, whose right ends reach the screen's edge, and a press there began a resize instead of moving the slider (Nick 2026-12-27: "it switches to window resize when I'm in full screen").
+                let edge = if ctx.is_maximized { ResizeEdge::None } else { chrome::get_resize_edge(ctx.viewport, ctx.cursor_x, ctx.cursor_y) };
                 if edge != ResizeEdge::None {
                     return EventResponse::StartResize(edge);
                 }
@@ -678,6 +679,9 @@ impl FluorApp for OpsinApp {
             return CursorIcon::Pointer;
         }
         // Resize arrows only where a press would actually resize — the bar body below the sliver stays Default (it moves the window).
+        if ctx.is_maximized {
+            return CursorIcon::Default;
+        }
         match chrome::get_resize_edge(ctx.viewport, x, y) {
             ResizeEdge::Top | ResizeEdge::Bottom => CursorIcon::NsResize,
             ResizeEdge::Left | ResizeEdge::Right => CursorIcon::EwResize,
